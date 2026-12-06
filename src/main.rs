@@ -309,12 +309,15 @@ enum Screen {
 
 #[derive(Clone, Copy, PartialEq)]
 enum TrialStage {
+    Explore,
+    Narrow,
     Initial,
     Replay,
     Sensor,
 }
 
 const DAILY_SEED: u64 = 0xA11_DA17;
+const DISCOVERY_CM: [f32; 3] = [24.0, 8.0, 72.0];
 
 const TRANSFER_STEPS: [&str; 4] = [
     "J'ai ouvert les options souris du jeu",
@@ -567,7 +570,7 @@ impl App {
             self.ads_ratio = 1.0;
             self.error = None;
             self.notice = None;
-            return Some(games::DEFAULT_CM_PER_360);
+            return Some(DISCOVERY_CM[0]);
         }
         let sens = if self.unknown_game() { Some(1.0) } else { parse(&self.sens_text) };
         let (Some(sens), Some(fov)) = (sens, parse(&self.fov_text)) else {
@@ -612,6 +615,14 @@ impl App {
 
     fn start_with_cm(&mut self, live: bool, cm: f32) {
         match self.mode {
+            TestKind::Calibration if self.from_zero => {
+                self.live_path_cm.clear();
+                self.live_note = None;
+                self.session_stats = None;
+                self.begin_confirm(cm, None);
+                self.confirm_cm = DISCOVERY_CM;
+                self.stage = TrialStage::Explore;
+            }
             TestKind::Calibration if live => {
                 self.stage = TrialStage::Initial;
                 self.base_cm = cm;
@@ -1050,7 +1061,7 @@ impl App {
         let seed = if short { 0xDEC1_DE02 } else { 0xCA11_BA7E };
         srand(seed);
         self.spawn_test_at(cm, TestKind::Confirm, self.train);
-        self.test.as_mut().unwrap().configure_trial(seed, short);
+        self.test.as_mut().unwrap().configure_trial(seed, short, self.from_zero);
         self.grab(true);
         self.screen = Screen::Playing;
     }
@@ -1090,6 +1101,21 @@ impl App {
         ranking.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
         let first = ranking[0];
         let second = ranking[1];
+        if matches!(self.stage, TrialStage::Explore | TrialStage::Narrow) {
+            let exploring = self.stage == TrialStage::Explore;
+            let best = self.confirm_cm[first];
+            let request_dpi_test = self.request_dpi_test;
+            self.begin_confirm(best, None);
+            self.request_dpi_test = request_dpi_test;
+            if exploring {
+                let factor = 3.0_f32.sqrt();
+                self.confirm_cm = [best, (best / factor).max(5.0), (best * factor).min(200.0)];
+                self.stage = TrialStage::Narrow;
+            }
+            self.base_cm = best;
+            self.launch_trial();
+            return;
+        }
         let best = if self.stage == TrialStage::Initial {
             self.initial_scores = scores;
             self.initial_components = components;
@@ -1528,7 +1554,7 @@ impl App {
                         self.sensor_result = "Essai matériel incomplet : DPI initial conservé.".to_owned();
                         self.screen = Screen::RestoreDpi;
                     } else { self.screen = Screen::Setup; }
-                } else if self.stage == TrialStage::Initial && chars.contains(&'p') {
+                } else if matches!(self.stage, TrialStage::Initial | TrialStage::Explore) && chars.contains(&'p') {
                     self.request_dpi_test = !self.request_dpi_test;
                 } else if clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
                     self.launch_trial();
@@ -1555,6 +1581,7 @@ impl App {
                     self.screen = Screen::Transfer;
                 } else if chars.contains(&'r') {
                     self.notice = None;
+                    self.from_zero = false;
                     self.screen = Screen::Setup;
                 } else if escape {
                     self.notice = None;
@@ -1752,6 +1779,15 @@ impl App {
                         mean(&stats.click_reaction_ms), mean(&stats.movement_to_hit_ms)), 685.0, 26.0, WHITE_SOFT);
                     self.ui.center(&self.reliability, 760.0, 26.0, GREY);
                     self.ui.center(&self.decision_note, 805.0, 26.0, GOLD);
+                    if stats.pursuit_duration.iter().all(|&t| t > 0.0) {
+                        let error = |i: usize| stats.pursuit_error_time[i] / stats.pursuit_duration[i];
+                        self.ui.center(&format!("Écart moyen en suivi : latéral {:.1}° · avant/arrière {:.1}° · courbe {:.1}° · zigzag {:.1}°",
+                            error(0), error(1), error(2), error(3)), 854.0, 24.0, GREY);
+                    }
+                    if stats.traces > 0 {
+                        self.ui.center(&format!("Flicks : détours {:.0} % · retours en arrière {:.0} % de la distance à la cible",
+                            100.0 * stats.path_excess / stats.traces as f32, 100.0 * stats.path_backwards / stats.traces as f32), 897.0, 24.0, GREY);
+                    }
                 }
                 self.ui.center("Échap pour revenir au résultat", 970.0, 28.0, GREY);
             }
@@ -1836,8 +1872,8 @@ impl App {
             ui.center(&format!("DPI de la souris     {}_", self.dpi_text), 440.0, 46.0, ACCENT);
             ui.center("Retour arrière : effacer   ·   L : lire le DPI actif   ·   M : mesurer", 510.0, 28.0, GREY);
             ui.center(&self.dpi_source, 565.0, 24.0, GREY);
-            ui.center("Visez les cibles, puis suivez la cible mobile. La vitesse s’ajuste pendant le test.", 640.0, 30.0, WHITE_SOFT);
-            ui.center("Départ à 35 cm/360°. Pour tester votre sensibilité actuelle, choisissez « Affiner mon réglage ».", 695.0, 28.0, GREY);
+            ui.center("Essayez trois sensibilités très différentes sur le même parcours.", 640.0, 30.0, WHITE_SOFT);
+            ui.center("Deux séries de trois manches affinent ensuite le meilleur score. Gardez le même DPI.", 695.0, 28.0, GREY);
             if let Some(error) = &self.error {
                 ui.center(error, 780.0, 28.0, RED);
             }
@@ -1948,6 +1984,9 @@ impl App {
 
     fn trial_label(&self) -> String {
         let label = match self.stage {
+            TrialStage::Explore => "Exploration (série 1/3)",
+            TrialStage::Narrow => "Affinage (série 2/3)",
+            TrialStage::Initial if self.from_zero => "Confirmation (série 3/3)",
             TrialStage::Initial => "Mesure",
             TrialStage::Replay => "Départage sur un second parcours",
             TrialStage::Sensor => "Vérification du DPI",
@@ -1962,7 +2001,7 @@ impl App {
         ui.center(&self.trial_label(), 420.0, 48.0, WHITE_SOFT);
         ui.center("Touchez les cibles puis accompagnez la boule jusqu’au bilan de la manche.", 515.0, 30.0, WHITE_SOFT);
         ui.center("Les manches s'enchaînent. Gardez le même DPI jusqu'au bilan.", 580.0, 28.0, GREY);
-        if self.stage == TrialStage::Initial {
+        if matches!(self.stage, TrialStage::Initial | TrialStage::Explore) {
             let toggle = if self.request_dpi_test { "P : essai matériel demandé, même sans signal de granularité" }
                 else { "P : demander aussi un essai avec un autre DPI physique" };
             ui.center(toggle, 735.0, 24.0, GREY);
@@ -2782,7 +2821,13 @@ fn trial_settings(found: f32, starting_cm: Option<f32>) -> [f32; 3] {
             return [start, center, other];
         }
     }
-    [center, faster, slower]
+    if center == faster {
+        [center, slower, slower * 1.12]
+    } else if center == slower {
+        [center, faster, faster / 1.12]
+    } else {
+        [center, faster, slower]
+    }
 }
 
 fn winning_trial(scores: [f32; 3]) -> usize {
@@ -2793,6 +2838,15 @@ fn winning_trial(scores: [f32; 3]) -> usize {
 #[cfg(test)]
 mod trial_tests {
     use super::*;
+
+    #[test]
+    fn discovery_finalists_are_distinct_even_at_the_limits() {
+        for center in [5.0, 8.0, 24.0, 72.0, 200.0] {
+            let [a, b, c] = trial_settings(center, None);
+            assert!(a != b && b != c && a != c);
+            assert!([a, b, c].iter().all(|v| (5.0..=200.0).contains(v)));
+        }
+    }
 
     #[test]
     fn valorant_at_4000_dpi_keeps_entered_sensitivity_in_the_comparison() {

@@ -22,6 +22,43 @@ fn follow_credit(grace: f32, gaze: Vec2, travel: Vec2, dt: f32) -> f32 {
     if gaze.dot(travel) > 0.0 { 0.15 } else { (grace - dt).max(0.0) }
 }
 
+// Four continuous sections: lateral sweep, fore/aft sweep, arc and zigzag.
+fn discovery_track(progress: f32, mirror: f32) -> (usize, Vec2) {
+    let t = progress.clamp(0.0, 1.0) * 4.0;
+    let section = (t as usize).min(3);
+    let u = t - section as f32;
+    let wave = |v: f32| (v * std::f32::consts::TAU).sin();
+    let p = match section {
+        0 => vec2(15.0 * wave(u), 0.0),
+        1 => vec2(0.0, 12.0 * wave(u)),
+        2 => vec2(12.0 * wave(u), 7.0 * (1.0 - (u * std::f32::consts::TAU).cos())),
+        _ => {
+            let points = [Vec2::ZERO, vec2(8.0, 6.0), vec2(16.0, -6.0), vec2(24.0, 6.0), vec2(32.0, -6.0)];
+            let i = ((u * 4.0) as usize).min(3);
+            points[i].lerp(points[i + 1], u * 4.0 - i as f32)
+        }
+    };
+    (section, vec2(p.x * mirror, 5.0 + p.y))
+}
+
+fn flick_path(trace: &[(f64, f32, f32)], origin: Vec2, axis: Vec2, span: f32) -> (f32, f32, f32) {
+    let mut previous = origin;
+    let (mut length, mut backwards, mut lateral, mut max_offset) = (0.0, 0.0, 0.0, 0.0_f32);
+    for &(_, x, y) in trace {
+        let point = vec2(x, y);
+        let delta = point - previous;
+        if delta.length_squared() < 0.01 { continue; }
+        length += delta.length();
+        backwards += (-axis.dot(delta)).max(0.0);
+        lateral += axis.perp_dot(delta).abs();
+        max_offset = max_offset.max(axis.perp_dot(point - origin).abs());
+        previous = point;
+    }
+    // Discount one outward-and-return lateral arc before counting repeated deviations.
+    ((length - previous.distance(origin)).max(0.0) / span, backwards / span,
+        (lateral - 2.0 * max_offset).max(0.0) / span)
+}
+
 #[derive(PartialEq, Clone, Copy)]
 pub enum TestKind {
     /// 12 cibles flick puis 8 s de tracking, pour comparer deux sensibilités.
@@ -213,6 +250,11 @@ pub struct Stats {
     pub tremor: f32,
     pub correction_ms: f32,
     pub traces: u32,
+    pub path_excess: f32,
+    pub path_backwards: f32,
+    pub path_zigzag: f32,
+    pub pursuit_error_time: [f32; 4],
+    pub pursuit_duration: [f32; 4],
     /// Somme des écarts au moment du clic : positif = trop à droite / trop haut.
     pub bias_yaw: f32,
     pub bias_pitch: f32,
@@ -238,12 +280,18 @@ impl Stats {
         let movement = self.movement_to_hit_ms.iter().sum::<f32>() / self.movement_to_hit_ms.len() as f32;
         let latency = 600.0 / (600.0 + movement);
         let correction = self.adjustment_ms.iter().sum::<f32>() / self.adjustment_ms.len().max(1) as f32;
-        let control = 1.0 / (1.0 + self.avg_overshoot() / 2.0 + self.avg_tremor() + correction / 500.0);
+        let path_cost = (self.path_excess + self.path_backwards + self.path_zigzag) / self.traces as f32;
+        let control = 1.0 / (1.0 + self.avg_overshoot() / 2.0 + self.avg_tremor() + correction / 500.0 + path_cost);
         let consistency = 300.0 / (300.0 + spread);
         let mean_error = self.impacts.iter().map(|(x, y)| x.hypot(*y)).sum::<f32>()
             / self.impacts.len().max(1) as f32;
         let placement = 1.0 / (1.0 + mean_error / 2.0);
-        Some([35.0 * self.accuracy(), 30.0 * self.tracking_pct() / 100.0,
+        let mut tracking = self.tracking_pct() / 100.0;
+        if self.pursuit_duration.iter().all(|&t| t > 0.0) {
+            let proximity: f32 = (0..4).map(|i| 1.0 / (1.0 + self.pursuit_error_time[i] / self.pursuit_duration[i])).sum::<f32>() / 4.0;
+            tracking = tracking * 0.8 + proximity * 0.2;
+        }
+        Some([35.0 * self.accuracy(), 30.0 * tracking,
             15.0 * latency, 10.0 * control, 5.0 * placement, 5.0 * consistency])
     }
 
@@ -442,6 +490,7 @@ pub struct AimTest {
     fine_motion: FineMotion,
     onset: PursuitOnset,
     tracking_seed: u64,
+    discovery_duration: Option<f32>,
     live_window: f32,
     live_on: f32,
     live_aim0: Vec2,
@@ -519,6 +568,7 @@ impl AimTest {
             fine_motion: FineMotion::default(),
             onset: PursuitOnset::default(),
             tracking_seed: 0x71AC,
+            discovery_duration: None,
             live_window: 0.0,
             live_on: 0.0,
             live_aim0: Vec2::ZERO,
@@ -592,13 +642,14 @@ impl AimTest {
         test
     }
 
-    pub fn configure_trial(&mut self, seed: u64, short: bool) {
+    pub fn configure_trial(&mut self, seed: u64, short: bool, discovery: bool) {
         self.tracking_seed = seed ^ 0x71AC;
         if short {
             self.flick_left = 6;
             self.track_left = 6.0;
             self.flick_time_left = 20.0;
         }
+        self.discovery_duration = discovery.then_some(self.track_left);
     }
 
     pub fn elapsed(&self) -> f32 {
@@ -946,7 +997,17 @@ impl AimTest {
                 let position = vec2(self.target_yaw, self.target_pitch);
                 let remaining = self.track_goal - position;
                 let step = 34.0 * SPEEDS[self.settings.speed].1 * dt;
-                let travel = remaining.clamp_length_max(step);
+                let mut arrived = remaining.length() <= step;
+                let travel = if let Some(duration) = self.discovery_duration {
+                    let mirror = if self.tracking_seed & 4 == 0 { 1.0 } else { -1.0 };
+                    let (section, target) = discovery_track(1.0 - (self.track_left - dt) / duration, mirror);
+                    let before = discovery_track(1.0 - self.track_left / duration, mirror).0;
+                    arrived = before != section;
+                    let error = vec2(self.yaw, self.pitch).distance(target);
+                    self.stats.pursuit_error_time[section] += dt * error;
+                    self.stats.pursuit_duration[section] += dt;
+                    target - position
+                } else { remaining.clamp_length_max(step) };
                 self.target_yaw += travel.x;
                 self.target_pitch += travel.y;
                 let gaze = vec2(self.yaw, self.pitch) - previous_aim;
@@ -969,7 +1030,6 @@ impl AimTest {
                     self.stats.reaction_ms.push(delay);
                     self.reset_track_window();
                 }
-                let arrived = remaining.length() <= step;
                 if self.live_window >= 0.5 || arrived {
                     if self.onset.started { self.analyze_follow(); }
                     self.reset_track_window();
@@ -1256,6 +1316,11 @@ impl AimTest {
             .unwrap_or(0.0);
 
         self.stats.overshoot += overshoot;
+        let (excess, backwards, zigzag) = flick_path(&self.trace, vec2(origin.0, origin.1),
+            vec2(v.0, v.1).normalize(), vlen2.sqrt());
+        self.stats.path_excess += excess;
+        self.stats.path_backwards += backwards;
+        self.stats.path_zigzag += zigzag;
         self.stats.tremor += tremor;
         self.stats.correction_ms += correction;
         self.stats.traces += 1;
@@ -1547,6 +1612,30 @@ mod calibration_tests {
 #[cfg(test)]
 mod tracking_tests {
     use super::*;
+
+    #[test]
+    fn discovery_path_is_continuous_and_visits_all_four_patterns() {
+        let mut last = discovery_track(0.0, 1.0).1;
+        let mut samples = [0; 4];
+        for i in 1..=800 {
+            let t = i as f32 / 800.0;
+            let (section, pos) = discovery_track(t, 1.0);
+            samples[section] += 1;
+            assert!(pos.distance(last) < 1.0);
+            assert_eq!(pos.x, -discovery_track(t, -1.0).1.x);
+            last = pos;
+        }
+        assert!(samples.iter().all(|&n| n >= 199));
+    }
+
+    #[test]
+    fn flick_paths_distinguish_direct_motion_backtracking_and_alternating_deviations() {
+        let metrics = |points: &[(f64, f32, f32)]| flick_path(points, Vec2::ZERO, Vec2::X, 10.0);
+        assert_eq!(metrics(&[(0.0, 10.0, 0.0)]), (0.0, 0.0, 0.0));
+        assert!(metrics(&[(0.0, 12.0, 0.0), (0.1, 10.0, 0.0)]).1 > 0.19);
+        let zig = metrics(&[(0.0, 2.0, 2.0), (0.1, 5.0, -2.0), (0.2, 8.0, 2.0), (0.3, 10.0, 0.0)]);
+        assert!(zig.0 > 0.0 && zig.2 > 0.0);
+    }
 
     #[test]
     fn path_visits_both_axes_and_stays_above_floor() {
