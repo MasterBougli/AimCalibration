@@ -626,7 +626,7 @@ impl App {
                 self.live_note = None;
                 self.session_stats = None;
                 self.live_path_cm.clear();
-                self.begin_confirm(cm);
+                self.begin_confirm(cm, None);
             }
             _ => {
                 self.train_cm = cm;
@@ -1020,12 +1020,12 @@ impl App {
             "La session s'est terminée avant stabilisation. Relancez pour affiner.".to_owned()
         });
         self.session_stats = Some(stats);
-        self.begin_confirm(found);
+        let starting_cm = (!self.from_zero && !self.unknown_game()).then_some(start);
+        self.begin_confirm(found, starting_cm);
     }
 
-    fn begin_confirm(&mut self, found: f32) {
-        let center = found.clamp(5.0, 200.0);
-        self.confirm_cm = [center, (center / 1.12).max(5.0), (center * 1.12).min(200.0)];
+    fn begin_confirm(&mut self, found: f32, starting_cm: Option<f32>) {
+        self.confirm_cm = trial_settings(found, starting_cm);
         self.stage = TrialStage::Initial;
         self.original_dpi = self.dpi;
         self.reliability.clear();
@@ -1837,7 +1837,7 @@ impl App {
             ui.center("Retour arrière : effacer   ·   L : lire le DPI actif   ·   M : mesurer", 510.0, 28.0, GREY);
             ui.center(&self.dpi_source, 565.0, 24.0, GREY);
             ui.center("Visez les cibles, puis suivez la cible mobile. La vitesse s’ajuste pendant le test.", 640.0, 30.0, WHITE_SOFT);
-            ui.center("Trois manches mesurent ensuite vos gestes et vos clics pour retenir un seul réglage.", 695.0, 28.0, GREY);
+            ui.center("Départ à 35 cm/360°. Pour tester votre sensibilité actuelle, choisissez « Affiner mon réglage ».", 695.0, 28.0, GREY);
             if let Some(error) = &self.error {
                 ui.center(error, 780.0, 28.0, RED);
             }
@@ -2771,6 +2771,20 @@ fn replay_winner(pair: [usize; 2], initial: [f32; 3], replay: [f32; 3]) -> (usiz
     (best, delta.abs() > 3.0 && first * second > 0.0, delta.abs())
 }
 
+fn trial_settings(found: f32, starting_cm: Option<f32>) -> [f32; 3] {
+    let center = found.clamp(5.0, 200.0);
+    let faster = (center / 1.12).max(5.0);
+    let slower = (center * 1.12).min(200.0);
+    if let Some(start) = starting_cm {
+        // Index zero is the reference kept when scores are close.
+        if (start - center).abs() > 0.001 {
+            let other = if start < center && slower > center || faster == center { slower } else { faster };
+            return [start, center, other];
+        }
+    }
+    [center, faster, slower]
+}
+
 fn winning_trial(scores: [f32; 3]) -> usize {
     let best_variant = if scores[1] >= scores[2] { 1 } else { 2 };
     if scores[best_variant] > scores[0] + 3.0 { best_variant } else { 0 }
@@ -2779,6 +2793,19 @@ fn winning_trial(scores: [f32; 3]) -> usize {
 #[cfg(test)]
 mod trial_tests {
     use super::*;
+
+    #[test]
+    fn valorant_at_4000_dpi_keeps_entered_sensitivity_in_the_comparison() {
+        let yaw = GAMES[0].yaw;
+        let start = games::cm_per_360(yaw, 0.48, 4000.0);
+        assert!((start - 6.804).abs() < 0.001);
+        assert!((games::sens_for(yaw, games::DEFAULT_CM_PER_360, 4000.0) - 0.0933).abs() < 0.0001);
+        let settings = trial_settings(start * 1.3, Some(start));
+        assert_eq!(settings[0], start);
+        assert_eq!(settings[1], start * 1.3);
+        assert!(settings[2] > settings[1]);
+        assert_eq!(winning_trial([80.0, 81.0, 82.0]), 0);
+    }
 
     #[test]
     fn small_differences_keep_the_adaptive_setting() {
