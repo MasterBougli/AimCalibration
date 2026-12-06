@@ -1,5 +1,7 @@
 # Licences des bibliothèques tierces
 
+La lecture du DPI sous Windows utilise les interfaces HID de Windows via `windows-sys`. Les références publiques ayant servi à identifier les périphériques et les formats de rapports comprennent [OpenRazer](https://github.com/openrazer/openrazer), [ckb-next](https://github.com/ckb-next/ckb-next), [libratbag](https://github.com/libratbag/libratbag) et les [pilotes HID ROCCAT du noyau Linux](https://github.com/torvalds/linux/tree/v6.6/drivers/hid). Les modèles et variantes reconnus figurent dans le [README](README.md#souris-compatibles-avec-la-lecture-matérielle).
+
 Aim Calibration utilise les bibliothèques open source suivantes. Elles restent la propriété de leurs auteurs respectifs et sont soumises à leurs propres licences. Elles sont utilisées sous la licence MIT lorsque plusieurs licences sont proposées, sauf `foldhash` et `zlib-rs`, utilisées sous licence Zlib.
 
 | Bibliothèque | Version | Licence |

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod aim;
+mod dpi_hid;
 mod games;
 mod mouse_info;
 mod persist;
@@ -8,8 +9,8 @@ mod sfx;
 mod win;
 
 use aim::{
-    AimTest, Crosshair, DEFAULT_DURATION, DURATIONS, FLICK_TARGETS, LIFETIMES, MOTIONS, MissReplay, NORMAL, PRESETS,
-    Phase, SIZES, SPEEDS, Settings, Stats, TRACK_DURATION, TestKind, XHAIR_COLORS, XHAIR_GAPS, XHAIR_LENGTHS,
+    AimTest, Crosshair, DEFAULT_DURATION, DURATIONS, LIFETIMES, MOTIONS, MissReplay, NORMAL, PRESETS,
+    Phase, SIZES, SPEEDS, Settings, Stats, TestKind, XHAIR_COLORS, XHAIR_GAPS, XHAIR_LENGTHS,
     XHAIR_THICK, ZONES,
 };
 use persist::Entry;
@@ -20,31 +21,41 @@ use macroquad::miniquad;
 use macroquad::prelude::*;
 use macroquad::rand::{gen_range, srand};
 
-const ROUNDS: usize = 6;
+
 const RESULTS_FILE: &str = "resultats_sensibilite.txt";
 const RECORDS_FILE: &str = "records_entrainement.txt";
 
 const MENU: &[(&str, &str)] = &[
-    ("Trouver ma sensibilité", "La sensibilité change pendant le flick et le tracking, jusqu'à la bonne"),
-    ("Entraînement", "Flick, tracking, micro-ajustements, switching, réflexes et routine"),
-    ("Historique", "Scores et sensibilités trouvées au fil du temps"),
-    ("Viseur", "Couleur, écart, longueur, épaisseur et point central"),
-    ("Options", "Volume des sons et inversion de l'axe vertical"),
-    ("Aide", "DPI, cm/360°, eDPI : tout comprendre en une minute"),
-    ("Quitter", "À bientôt !"),
+    ("Calibrer ma sensibilité", "Partir de zéro ou affiner mon réglage actuel"),
+    ("Entraînement", "Choisir un exercice, un défi ou une routine"),
+    ("Historique", "Revoir mes scores et mes sensibilités"),
+    ("Réglages et aide", "Personnaliser le viseur, le son et les commandes"),
+];
+
+const CALIBRATION_MENU: &[(&str, &str)] = &[
+    ("Partir de zéro", "Je connais mon DPI ou je souhaite le mesurer"),
+    ("Affiner mon réglage", "Je connais ma sensibilité dans un jeu"),
+    ("Retour", "Revenir à l'accueil"),
+];
+
+const SETTINGS_MENU: &[(&str, &str)] = &[
+    ("Viseur", "Couleur, dimensions et point central"),
+    ("Options", "Volume sonore et inversion de l'axe vertical"),
+    ("Aide", "Comprendre le DPI, la sensibilité et le champ de vision"),
+    ("Retour", "Revenir à l'accueil"),
 ];
 
 const TRAIN_MENU: &[(&str, &str)] = &[
     ("Flick", "De grands mouvements pour éliminer des cibles éloignées"),
-    ("Tracking", "La cible strafe : elle change de direction d'un coup"),
+    ("Tracking", "Suivez la boule sur de longues traversées horizontales, verticales et diagonales"),
     ("Micro-ajustements", "De toutes petites corrections autour du viseur"),
     ("Switching", "Alternez rapidement entre deux cibles"),
     ("Réflexes", "Tirez dès que la cible apparaît"),
     ("Peeks", "La cible sort d'un mur : tirez pendant qu'elle est visible"),
     ("Flick en mouvement", "Le viseur dérive, puis une cible apparaît"),
     ("Contre-strafe", "La cible s'arrête net : tirez seulement à ce moment"),
-    ("Défi du jour", "Les mêmes cibles chaque jour, pour comparer à hier"),
     ("Échauffement", "S'arrête dès que vous retrouvez votre niveau récent"),
+    ("Défi du jour", "Les mêmes cibles chaque jour, pour comparer à hier"),
     ("Routine du jour", "10 minutes : flick, vos points faibles, et 15 s de repos entre chaque"),
     ("Retour", "Revenir au menu principal"),
 ];
@@ -271,6 +282,8 @@ const RED: Color = Color::new(1.0, 0.4, 0.4, 1.0);
 #[derive(PartialEq, Clone, Copy)]
 enum Screen {
     MainMenu,
+    CalibrationMenu,
+    SettingsMenu,
     TrainMenu,
     Setup,
     TrainingIntro,
@@ -281,16 +294,24 @@ enum Screen {
     RoutineBrief,
     RoutineRest,
     RoutineSummary,
-    Intro,
     Playing,
     Paused,
-    RoundResult,
     ConfirmIntro,
-    ConfirmChoice,
+    PhysicalDpi,
+    RestoreDpi,
     Final,
     Transfer,
+    FollowAdvice,
     Help,
     DpiMeasure,
+    HardwareDpi,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TrialStage {
+    Initial,
+    Replay,
+    Sensor,
 }
 
 const DAILY_SEED: u64 = 0xA11_DA17;
@@ -312,7 +333,12 @@ struct App {
     ui: Ui,
     screen: Screen,
     mode: TestKind,
+    from_zero: bool,
+    calibrated_training_cm: Option<f32>,
+    menu_pointer: Option<Vec2>,
     menu_sel: usize,
+    calibration_sel: usize,
+    settings_sel: usize,
     train_sel: usize,
     help_return: Screen,
     crosshair: Crosshair,
@@ -339,10 +365,21 @@ struct App {
     rest_until: f64,
     sens_history: Vec<persist::SensEntry>,
     live_path_cm: Vec<f32>,
-    confirm_cm: [f32; 2],
-    confirm_order: [usize; 2],
+    confirm_cm: [f32; 3],
+    confirm_order: Vec<usize>,
+    stage: TrialStage,
+    initial_scores: [f32; 3],
+    initial_components: [[f32; 6]; 3],
+    decision_note: String,
+    dpi_windows: (u32, u32),
+    original_dpi: f32,
+    sensor_text: String,
+    reliability: String,
+    sensor_result: String,
+    sensor_short: bool,
+    request_dpi_test: bool,
     confirm_slot: usize,
-    confirm_stats: [Option<Stats>; 2],
+    confirm_stats: [Option<Stats>; 3],
     last_elapsed: f32,
     in_routine: bool,
     in_daily: bool,
@@ -371,13 +408,6 @@ struct App {
     dpi: f32,
     fov: f32,
     base_cm: f32,
-    round: usize,
-    // Intervalle de multiplicateurs de sensibilité testés (1.0 = sensibilité de départ).
-    lo: f32,
-    hi: f32,
-    order: [f32; 2],
-    slot: usize,
-    results: [Option<Stats>; 2],
     test: Option<AimTest>,
     last_mouse: Option<Vec2>,
     measure_ref: usize,
@@ -386,6 +416,13 @@ struct App {
     measure_counts: Vec2,
     measure_error: Option<String>,
     mice: Vec<MouseInfo>,
+    dpi_reply: Option<std::sync::mpsc::Receiver<dpi_hid::Scan>>,
+    dpi_readings: Vec<dpi_hid::Reading>,
+    dpi_index: usize,
+    dpi_unavailable: Vec<String>,
+    auto_dpi: bool,
+    dpi_return: Screen,
+    dpi_source: String,
 }
 
 impl App {
@@ -395,7 +432,12 @@ impl App {
             ui: Ui::load(),
             screen: Screen::MainMenu,
             mode: TestKind::Calibration,
+            from_zero: false,
+            calibrated_training_cm: None,
+            menu_pointer: None,
             menu_sel: 0,
+            calibration_sel: 0,
+            settings_sel: 0,
             train_sel: 0,
             help_return: Screen::MainMenu,
             crosshair: profile.crosshair,
@@ -422,10 +464,21 @@ impl App {
             rest_until: 0.0,
             sens_history: persist::load_sens_history(),
             live_path_cm: Vec::new(),
-            confirm_cm: [0.0, 0.0],
-            confirm_order: [0, 1],
+            confirm_cm: [0.0; 3],
+            confirm_order: vec![0, 1, 2],
+            stage: TrialStage::Initial,
+            initial_scores: [0.0; 3],
+            initial_components: [[0.0; 6]; 3],
+            decision_note: String::new(),
+            dpi_windows: (0, 0),
+            original_dpi: 800.0,
+            sensor_text: String::new(),
+            reliability: String::new(),
+            sensor_result: String::new(),
+            sensor_short: false,
+            request_dpi_test: false,
             confirm_slot: 0,
-            confirm_stats: [None, None],
+            confirm_stats: [None, None, None],
             last_elapsed: 0.0,
             in_routine: false,
             in_daily: false,
@@ -454,12 +507,6 @@ impl App {
             dpi: 800.0,
             fov: 103.0,
             base_cm: 0.0,
-            round: 0,
-            lo: 0.5,
-            hi: 1.5,
-            order: [0.5, 1.5],
-            slot: 0,
-            results: [None, None],
             test: None,
             last_mouse: None,
             measure_ref: 0,
@@ -468,6 +515,13 @@ impl App {
             measure_counts: Vec2::ZERO,
             measure_error: None,
             mice: mouse_info::detect(),
+            dpi_reply: None,
+            dpi_readings: Vec::new(),
+            dpi_index: 0,
+            dpi_unavailable: Vec::new(),
+            auto_dpi: false,
+            dpi_return: Screen::Setup,
+            dpi_source: "Valeur enregistrée ou par défaut".to_owned(),
         }
     }
 
@@ -482,14 +536,6 @@ impl App {
         } else {
             Some(self.measures.iter().sum::<f32>() / self.measures.len() as f32)
         }
-    }
-
-    fn cm(&self, mult: f32) -> f32 {
-        self.base_cm / mult
-    }
-
-    fn final_mult(&self) -> f32 {
-        (self.lo + self.hi) / 2.0
     }
 
     fn grab(&mut self, on: bool) {
@@ -507,29 +553,27 @@ impl App {
         delta
     }
 
-    fn new_round(&mut self) {
-        self.order = if gen_range(0.0f32, 1.0) < 0.5 {
-            [self.lo, self.hi]
-        } else {
-            [self.hi, self.lo]
-        };
-        self.slot = 0;
-        self.results = [None, None];
-        self.screen = Screen::Intro;
-    }
-
     /// Valide les champs de réglage ; renvoie la sensibilité en cm/360°.
     fn read_settings(&mut self) -> Option<f32> {
         let parse = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
-        let sens = if self.unknown_game() { Some(1.0) } else { parse(&self.sens_text) };
-        let (Some(dpi), Some(sens), Some(fov)) = (parse(&self.dpi_text), sens, parse(&self.fov_text)) else {
-            self.error = Some("Valeurs invalides : vérifiez le DPI, la sensibilité et le FOV.".to_owned());
+        let Some(dpi) = parse(&self.dpi_text).filter(|dpi| (50.0..=64000.0).contains(dpi)) else {
+            self.error = Some("Le DPI doit être compris entre 50 et 64000.".to_owned());
             return None;
         };
-        if !(100.0..=32000.0).contains(&dpi) {
-            self.error = Some("Le DPI doit être compris entre 100 et 32000.".to_owned());
-            return None;
+        if self.from_zero {
+            self.dpi = dpi;
+            self.fov = 103.0;
+            self.v_ratio = 1.0;
+            self.ads_ratio = 1.0;
+            self.error = None;
+            self.notice = None;
+            return Some(games::DEFAULT_CM_PER_360);
         }
+        let sens = if self.unknown_game() { Some(1.0) } else { parse(&self.sens_text) };
+        let (Some(sens), Some(fov)) = (sens, parse(&self.fov_text)) else {
+            self.error = Some("Vérifiez la sensibilité et le FOV.".to_owned());
+            return None;
+        };
         if !(60.0..=130.0).contains(&fov) {
             self.error = Some("Le FOV horizontal doit être compris entre 60 et 130.".to_owned());
             return None;
@@ -563,8 +607,13 @@ impl App {
 
     fn start(&mut self, live: bool) {
         let Some(cm) = self.read_settings() else { return };
+        self.start_with_cm(live, cm);
+    }
+
+    fn start_with_cm(&mut self, live: bool, cm: f32) {
         match self.mode {
             TestKind::Calibration if live => {
+                self.stage = TrialStage::Initial;
                 self.base_cm = cm;
                 self.train_cm = cm;
                 self.live_note = None;
@@ -575,10 +624,9 @@ impl App {
             TestKind::Calibration => {
                 self.base_cm = cm;
                 self.live_note = None;
-                self.round = 0;
-                self.lo = 0.5;
-                self.hi = 1.5;
-                self.new_round();
+                self.session_stats = None;
+                self.live_path_cm.clear();
+                self.begin_confirm(cm);
             }
             _ => {
                 self.train_cm = cm;
@@ -648,7 +696,7 @@ impl App {
         if escape || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
             self.sfx.set_volume(self.volume);
             self.save_profile();
-            self.screen = Screen::MainMenu;
+            self.screen = Screen::SettingsMenu;
             return;
         }
         if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::Tab) || is_key_pressed(KeyCode::Up) {
@@ -756,7 +804,7 @@ impl App {
     }
 
     /// Met à jour la sélection d'un menu. Renvoie `(sélection, validé)`.
-    fn menu_action(&self, len: usize, mut sel: usize, clicked: bool) -> (usize, bool) {
+    fn menu_action(&mut self, len: usize, mut sel: usize, clicked: bool) -> (usize, bool) {
         if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::Tab) {
             sel = cycle(sel, len, 1);
         }
@@ -765,7 +813,9 @@ impl App {
         }
         let (mx, my) = mouse_position();
         let hovered = (0..len).find(|&i| menu_rect(i, len).contains(vec2(mx, my)));
-        if let Some(i) = hovered {
+        let pointer = vec2(mx, my);
+        let moved = self.menu_pointer.replace(pointer) != Some(pointer);
+        if (moved || clicked) && let Some(i) = hovered {
             sel = i;
         }
         let activate = is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) || (clicked && hovered.is_some());
@@ -776,7 +826,7 @@ impl App {
         const ROWS: usize = 5;
         if escape || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
             self.save_profile();
-            self.screen = Screen::MainMenu;
+            self.screen = Screen::SettingsMenu;
             return;
         }
         if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::Tab) {
@@ -804,25 +854,20 @@ impl App {
         self.screen = Screen::Help;
     }
 
-    fn activate_menu(&mut self, item: usize) -> bool {
+    fn open_calibration(&mut self, from_zero: bool) {
+        self.from_zero = from_zero;
+        self.field = 0;
+        self.in_daily = false;
+        self.in_routine = false;
         self.error = None;
-        match item {
-            0 => {
-                self.mode = TestKind::Calibration;
-                self.in_routine = false;
-                self.screen = Screen::Setup;
-            }
-            1 => self.screen = Screen::TrainMenu,
-            2 => self.screen = Screen::History,
-            3 => self.screen = Screen::Crosshair,
-            4 => self.screen = Screen::Options,
-            5 => self.open_help(),
-            _ => return true,
-        }
-        false
+        self.mode = TestKind::Calibration;
+        self.screen = Screen::Setup;
+        self.auto_dpi = true;
+        self.scan_hardware();
     }
 
     fn activate_train(&mut self, item: usize) {
+        self.from_zero = false;
         const MODES: [TestKind; 9] = [
             TestKind::Flick,
             TestKind::Tracking,
@@ -853,6 +898,12 @@ impl App {
             self.screen = Screen::Setup;
         } else {
             self.screen = Screen::MainMenu;
+        }
+        if self.screen == Screen::Setup && let Some(cm) = self.calibrated_training_cm.take() {
+            self.start_with_cm(false, cm);
+        } else if self.screen == Screen::Setup {
+            self.auto_dpi = true;
+            self.scan_hardware();
         }
     }
 
@@ -944,33 +995,15 @@ impl App {
         let _ = std::fs::write(RECORDS_FILE, out);
     }
 
-    fn choose(&mut self, slot: usize) {
-        let chosen = self.order[slot];
-        let mid = (self.lo + self.hi) / 2.0;
-        if chosen == self.lo {
-            self.hi = mid;
-        } else {
-            self.lo = mid;
-        }
-        self.round += 1;
-        if self.round >= ROUNDS {
-            if self.unknown_game() {
-                self.game = 0;
-            }
-            let sens = games::sens_for(GAMES[self.game].yaw, self.cm(self.final_mult()), self.dpi);
-            self.sens_text = format!("{sens:.3}");
-            self.session_stats = None;
-            self.live_note = None;
-            self.live_path_cm.clear();
-            self.save_profile();
-            self.record_sens(self.cm(self.final_mult()));
-            self.screen = Screen::Final;
-        } else {
-            self.new_round();
-        }
-    }
-
     fn finish_live(&mut self, stats: Stats, mult: f32, step: f32, locked: bool, path: Vec<f32>) {
+        if stats.calibration_flicks < aim::MIN_CALIBRATION_FLICKS {
+            self.error = Some(format!(
+                "{} gestes mesurés sur {} requis. Relancez et déplacez le viseur vers les cibles avant de cliquer.",
+                stats.calibration_flicks, aim::MIN_CALIBRATION_FLICKS
+            ));
+            self.screen = Screen::Setup;
+            return;
+        }
         let start = self.base_cm;
         self.live_path_cm = path.into_iter().map(|factor| start / factor.max(0.05)).collect();
         let found = start / mult;
@@ -981,29 +1014,132 @@ impl App {
             self.live_path_cm.push(found);
         }
         self.base_cm = found;
-        self.lo = 1.0;
-        self.hi = 1.0;
         self.live_note = Some(if locked {
             format!("Réglage stabilisé pendant le jeu, à environ ±{:.0} %.", (step * 100.0).max(1.0))
         } else {
             "La session s'est terminée avant stabilisation. Relancez pour affiner.".to_owned()
         });
-        if self.unknown_game() {
-            self.game = 0;
-        }
-        let sens = games::sens_for(GAMES[self.game].yaw, found, self.dpi);
-        self.sens_text = format!("{sens:.3}");
         self.session_stats = Some(stats);
         self.begin_confirm(found);
     }
 
     fn begin_confirm(&mut self, found: f32) {
-        let factor = if gen_range(0.0f32, 1.0) < 0.5 { 1.12 } else { 1.0 / 1.12 };
-        self.confirm_cm = [found, found * factor];
-        self.confirm_order = if gen_range(0.0f32, 1.0) < 0.5 { [0, 1] } else { [1, 0] };
+        let center = found.clamp(5.0, 200.0);
+        self.confirm_cm = [center, (center / 1.12).max(5.0), (center * 1.12).min(200.0)];
+        self.stage = TrialStage::Initial;
+        self.original_dpi = self.dpi;
+        self.reliability.clear();
+        self.decision_note.clear();
+        self.dpi_windows = (0, 0);
+        self.sensor_result.clear();
+        self.sensor_short = false;
+        self.request_dpi_test = false;
+        self.confirm_order = vec![0, 1, 2];
+        for i in (1..3).rev() {
+            self.confirm_order.swap(i, gen_range(0, i + 1));
+        }
         self.confirm_slot = 0;
-        self.confirm_stats = [None, None];
+        self.confirm_stats = [None, None, None];
+        self.error = None;
         self.screen = Screen::ConfirmIntro;
+    }
+
+    fn launch_trial(&mut self) {
+        let cm = self.confirm_cm[self.confirm_order[self.confirm_slot]];
+        let short = self.stage == TrialStage::Replay || (self.stage == TrialStage::Sensor && self.sensor_short);
+        let seed = if short { 0xDEC1_DE02 } else { 0xCA11_BA7E };
+        srand(seed);
+        self.spawn_test_at(cm, TestKind::Confirm, self.train);
+        self.test.as_mut().unwrap().configure_trial(seed, short);
+        self.grab(true);
+        self.screen = Screen::Playing;
+    }
+
+    fn finish_trial(&mut self, stats: Stats) {
+        if stats.trial_score().is_none() {
+            self.error = Some("Mesure insuffisante. Touchez au moins cinq cibles puis accompagnez la boule.".to_owned());
+            self.screen = Screen::ConfirmIntro;
+            return;
+        }
+        let index = self.confirm_order[self.confirm_slot];
+        if self.stage == TrialStage::Sensor {
+            let reference = self.confirm_stats[index].as_ref().unwrap().trial_score().unwrap();
+            let gain = stats.trial_score().unwrap() - reference;
+            if gain > 3.0 {
+                self.sensor_result = format!("DPI confirmé sur le même parcours (+{gain:.1} points).");
+                self.session_stats = Some(stats);
+                self.settle_sens(self.confirm_cm[index]);
+            } else {
+                self.sensor_result = format!("DPI initial retenu : écart du second essai {gain:+.1} points.");
+                self.screen = Screen::RestoreDpi;
+            }
+            return;
+        }
+        self.dpi_windows.0 += stats.fine_windows;
+        self.dpi_windows.1 += stats.coarse_steps;
+        self.confirm_stats[index] = Some(stats);
+        self.error = None;
+        self.confirm_slot += 1;
+        if self.confirm_slot < self.confirm_order.len() {
+            self.launch_trial();
+            return;
+        }
+        let components = self.confirm_stats.each_ref().map(|trial| trial.as_ref().unwrap().trial_components().unwrap());
+        let scores = components.map(|c| c.iter().sum::<f32>());
+        let mut ranking = [0usize, 1, 2];
+        ranking.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        let first = ranking[0];
+        let second = ranking[1];
+        let best = if self.stage == TrialStage::Initial {
+            self.initial_scores = scores;
+            self.initial_components = components;
+            if scores[first] - scores[second] <= 3.0 {
+                // Inverser l'ordre de passage des deux finalistes.
+                self.confirm_order.retain(|&i| i == first || i == second);
+                self.confirm_order.reverse();
+                self.confirm_slot = 0;
+                self.stage = TrialStage::Replay;
+                self.launch_trial();
+                return;
+            }
+            self.reliability = format!("Résultat stable sur ce parcours : avance de {:.1} points.", scores[first] - scores[second]);
+            winning_trial(scores)
+        } else {
+            let a = self.confirm_order[0];
+            let b = self.confirm_order[1];
+            let (selected, stable, gap) = replay_winner([a, b], self.initial_scores, scores);
+            self.reliability = if stable {
+                format!("Résultat stable : même gagnant sur deux parcours (+{gap:.1} points en moyenne).")
+            } else {
+                format!("Estimation provisoire : départage serré ou contradictoire ({gap:.1} points en moyenne).")
+            };
+            selected
+        };
+        let winner = self.confirm_stats[best].as_ref().unwrap().clone();
+        let rival = if self.stage == TrialStage::Replay {
+            *self.confirm_order.iter().find(|&&i| i != best).unwrap()
+        } else { *ranking.iter().find(|&&i| i != best).unwrap() };
+        let compared = if self.stage == TrialStage::Replay {
+            std::array::from_fn(|i| std::array::from_fn(|j| (self.initial_components[i][j] + components[i][j]) * 0.5))
+        } else { components };
+        self.decision_note = explain_selection(compared[best], compared[rival]);
+        let (fine, coarse) = self.dpi_windows;
+        self.sensor_short = self.stage == TrialStage::Replay;
+        self.base_cm = self.confirm_cm[best];
+        self.confirm_order = vec![best];
+        self.confirm_slot = 0;
+        self.live_note = Some(self.reliability.clone());
+        self.session_stats = Some(winner);
+        let coarse_motion = fine >= 30 && coarse as f32 >= fine as f32 * 0.5 && self.dpi <= 32000.0;
+        if coarse_motion || self.request_dpi_test {
+            self.sensor_text = if coarse_motion { format!("{:.0}", self.dpi * 2.0) } else { String::new() };
+            self.stage = TrialStage::Sensor;
+            self.screen = Screen::PhysicalDpi;
+        } else {
+            self.sensor_result = if fine < 30 { "DPI initial conservé : peu de corrections fines mesurées." }
+                else { "DPI initial conservé : aucun essai matériel supplémentaire suggéré." }.to_owned();
+            self.settle_sens(self.base_cm);
+        }
     }
 
     fn record_sens(&mut self, cm: f32) {
@@ -1014,10 +1150,9 @@ impl App {
 
     fn settle_sens(&mut self, cm: f32) {
         self.base_cm = cm;
-        self.lo = 1.0;
-        self.hi = 1.0;
         if self.unknown_game() {
             self.game = 0;
+            self.apply_game();
         }
         let sens = games::sens_for(GAMES[self.game].yaw, cm, self.dpi);
         self.sens_text = format!("{sens:.3}");
@@ -1026,35 +1161,11 @@ impl App {
         self.screen = Screen::Final;
     }
 
-    fn skip_confirm(&mut self) {
-        if let Some(note) = &mut self.live_note {
-            note.push_str(" Confirmation passée.");
-        }
-        self.settle_sens(self.confirm_cm[0]);
-    }
-
-    fn accept_confirm(&mut self, shown: usize) {
-        let idx = self.confirm_order[shown];
-        let chosen = self.confirm_cm[idx];
-        if idx == 0 {
-            if let Some(note) = &mut self.live_note {
-                note.push_str(" Confirmée à l'aveugle.");
-            }
-        } else {
-            let faster = chosen < self.confirm_cm[0];
-            self.live_note = Some(format!(
-                "Vous avez préféré la variante, 12 % plus {}. Elle remplace le résultat.",
-                if faster { "rapide" } else { "lente" }
-            ));
-        }
-        self.settle_sens(chosen);
-    }
-
     fn copy_result(&mut self) {
-        let cm = self.cm(self.final_mult());
+        let cm = self.base_cm;
         let game = GAMES.get(self.game).unwrap_or(&GAMES[0]);
         let sens = games::sens_for(game.yaw, cm, self.dpi);
-        let line = format!("{} · {:.0} DPI · {sens:.3}", game.name, self.dpi);
+        let line = format!("{} · {:.0} DPI · {sens:.4}", game.name, self.dpi);
         self.notice = Some(if win::copy_text(&line) {
             format!("Copié : {line}")
         } else {
@@ -1063,15 +1174,16 @@ impl App {
     }
 
     fn save(&mut self) {
-        let cm = self.cm(self.final_mult());
+        let cm = self.base_cm;
         let mut out = format!(
-            "Aim Calibration — résultat\n\nSensibilité idéale : {cm:.2} cm/360° ({:.2} pouces/360°)\nDPI : {}\n\n",
+            "Aim Calibration — résultat\n\nSensibilité recommandée : {cm:.2} cm/360° ({:.2} pouces/360°)\nDPI : {}\n\n",
             cm / 2.54,
             self.dpi
         );
+        out += &format!("{}\n{}\n{}\n\n", self.reliability, self.decision_note, self.sensor_result);
         for game in GAMES {
             let sens = games::sens_for(game.yaw, cm, self.dpi);
-            out += &format!("{:<30} {:.3}   (eDPI {:.0})\n", game.name, sens, sens * self.dpi);
+            out += &format!("{:<30} {:.4}   (eDPI {:.0})\n", game.name, sens, sens * self.dpi);
         }
         self.notice = Some(match std::fs::write(RESULTS_FILE, out) {
             Ok(()) => format!("Résultat sauvegardé dans {RESULTS_FILE}"),
@@ -1088,16 +1200,50 @@ impl App {
         let clicked = is_mouse_button_pressed(MouseButton::Left);
         let escape = is_key_pressed(KeyCode::Escape);
 
+        if self.screen != Screen::Setup || chars.iter().any(char::is_ascii_digit) || is_key_pressed(KeyCode::Backspace) {
+            self.auto_dpi = false;
+        }
+        if let Some(rx) = &self.dpi_reply {
+            match rx.try_recv() {
+                Ok(scan) => {
+                    self.dpi_readings = scan.readings;
+                    self.dpi_unavailable = scan.unavailable;
+                    self.dpi_reply = None;
+                    if self.auto_dpi && self.dpi_readings.len() == 1 && self.mice.len() == 1 {
+                        let found = &self.dpi_readings[0];
+                        self.dpi_text = found.x.to_string();
+                        self.dpi_source = format!("DPI horizontal lu sur {}", found.device);
+                    }
+                    self.auto_dpi = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.dpi_reply = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if chars.contains(&'l') && (matches!(self.screen, Screen::Setup | Screen::PhysicalDpi)
+            || (self.screen == Screen::DpiMeasure && !self.measuring)) {
+            self.dpi_return = self.screen;
+            self.screen = Screen::HardwareDpi;
+            self.scan_hardware();
+            return false;
+        }
         match self.screen {
             Screen::MainMenu => {
-                if escape {
+                if escape || (clicked && home_quit_rect().contains(mouse_position().into())) {
                     self.save_profile();
                     return true;
                 }
                 let (sel, go) = self.menu_action(MENU.len(), self.menu_sel, clicked);
                 self.menu_sel = sel;
                 if go {
-                    return self.activate_menu(sel);
+                    self.calibrated_training_cm = None;
+                    self.screen = match sel {
+                        0 => Screen::CalibrationMenu,
+                        1 => Screen::TrainMenu,
+                        2 => Screen::History,
+                        _ => Screen::SettingsMenu,
+                    };
+                    return false;
                 }
                 if is_key_pressed(KeyCode::F1) {
                     self.open_help();
@@ -1107,6 +1253,28 @@ impl App {
                 }
                 if is_key_pressed(KeyCode::Equal) || is_key_pressed(KeyCode::KpAdd) {
                     self.cycle_goal(1);
+                }
+            }
+            Screen::CalibrationMenu => {
+                let (sel, go) = self.menu_action(CALIBRATION_MENU.len(), self.calibration_sel, clicked);
+                self.calibration_sel = sel;
+                if escape || (go && sel == 2) {
+                    self.screen = Screen::MainMenu;
+                } else if go {
+                    self.open_calibration(sel == 0);
+                }
+            }
+            Screen::SettingsMenu => {
+                let (sel, go) = self.menu_action(SETTINGS_MENU.len(), self.settings_sel, clicked);
+                self.settings_sel = sel;
+                if escape || (go && sel == 3) {
+                    self.screen = Screen::MainMenu;
+                } else if go {
+                    match sel {
+                        0 => self.screen = Screen::Crosshair,
+                        1 => self.screen = Screen::Options,
+                        _ => self.open_help(),
+                    }
                 }
             }
             Screen::TrainMenu => {
@@ -1159,7 +1327,7 @@ impl App {
                     self.save_profile();
                     self.in_routine = false;
                     self.in_daily = false;
-                    self.screen = Screen::MainMenu;
+                    self.screen = if self.mode == TestKind::Calibration { Screen::CalibrationMenu } else { Screen::TrainMenu };
                     return false;
                 }
                 if is_key_pressed(KeyCode::F1) || chars.contains(&'h') {
@@ -1171,10 +1339,12 @@ impl App {
                     self.screen = Screen::DpiMeasure;
                     return false;
                 }
-                if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::Tab) {
+                if self.from_zero {
+                    self.field = 0;
+                } else if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::Tab) {
                     self.field = (self.field + 1) % 6;
                 }
-                if is_key_pressed(KeyCode::Up) {
+                if !self.from_zero && is_key_pressed(KeyCode::Up) {
                     self.field = (self.field + 5) % 6;
                 }
                 if self.field == 1 {
@@ -1191,6 +1361,9 @@ impl App {
                     }
                 }
                 let field = self.field;
+                if field == 0 && (chars.iter().any(char::is_ascii_digit) || is_key_pressed(KeyCode::Backspace)) {
+                    self.dpi_source = "DPI saisi".to_owned();
+                }
                 let unknown = self.unknown_game();
                 let text = match field {
                     0 => Some(&mut self.dpi_text),
@@ -1217,18 +1390,8 @@ impl App {
                 }
                 if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
                     self.start(self.mode == TestKind::Calibration);
-                } else if chars.contains(&'c') && self.mode == TestKind::Calibration {
+                } else if chars.contains(&'c') && self.mode == TestKind::Calibration && !self.from_zero {
                     self.start(false);
-                }
-            }
-            Screen::Intro => {
-                if escape {
-                    self.screen = Screen::Setup;
-                } else if clicked {
-                    let cm = self.cm(self.order[self.slot]);
-                    self.spawn_test_at(cm, TestKind::Calibration, self.train);
-                    self.grab(true);
-                    self.screen = Screen::Playing;
                 }
             }
             Screen::TrainingIntro => {
@@ -1308,70 +1471,82 @@ impl App {
                         return false;
                     }
                     if kind == TestKind::Confirm {
-                        self.confirm_stats[self.confirm_slot] = Some(stats);
-                        if self.confirm_slot == 0 {
-                            self.confirm_slot = 1;
-                            self.screen = Screen::ConfirmIntro;
-                        } else {
-                            self.screen = Screen::ConfirmChoice;
-                        }
-                        return false;
-                    }
-                    if kind != TestKind::Calibration {
-                        self.finish_training(stats);
-                        return false;
-                    }
-                    self.results[self.slot] = Some(stats);
-                    if self.slot == 0 {
-                        self.slot = 1;
-                        self.screen = Screen::Intro;
+                        self.finish_trial(stats);
                     } else {
-                        self.screen = Screen::RoundResult;
+                        self.finish_training(stats);
                     }
                 }
             }
             Screen::Paused => {
                 if clicked {
-                    self.grab(true);
-                    self.screen = Screen::Playing;
+                    if self.test.as_ref().is_some_and(|t| t.kind == TestKind::Confirm) {
+                        self.launch_trial();
+                    } else {
+                        self.grab(true);
+                        self.screen = Screen::Playing;
+                    }
                 } else if chars.contains(&'q') {
                     self.test = None;
                     self.in_routine = false;
-                    self.screen = Screen::MainMenu;
+                    if self.mode == TestKind::Calibration && self.stage == TrialStage::Sensor && self.dpi != self.original_dpi {
+                        self.sensor_result = "Essai interrompu : DPI initial conservé.".to_owned();
+                        self.screen = Screen::RestoreDpi;
+                    } else { self.screen = Screen::MainMenu; }
                 }
             }
-            Screen::RoundResult => {
-                if chars.contains(&'a') || is_key_pressed(KeyCode::Left) {
-                    self.choose(0);
-                } else if chars.contains(&'b') || is_key_pressed(KeyCode::Right) {
-                    self.choose(1);
-                } else if chars.contains(&'r') {
-                    self.new_round();
-                } else if escape {
-                    self.screen = Screen::MainMenu;
+            Screen::PhysicalDpi => {
+                if escape {
+                    self.sensor_result = "Essai matériel passé : DPI initial conservé.".to_owned();
+                    self.settle_sens(self.base_cm);
+                } else {
+                    if is_key_pressed(KeyCode::Backspace) { self.sensor_text.pop(); }
+                    for c in chars.iter().filter(|c| c.is_ascii_digit()) {
+                        if self.sensor_text.len() < 5 { self.sensor_text.push(*c); }
+                    }
+                    if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+                        if let Some(dpi) = self.sensor_text.parse::<f32>().ok().filter(|d| (50.0..=64000.0).contains(d) && *d != self.original_dpi) {
+                            self.dpi = dpi;
+                            self.dpi_text = format!("{dpi:.0}");
+                            self.dpi_source = "DPI confirmé pour l’essai matériel".to_owned();
+                            self.error = None;
+                            self.launch_trial();
+                        } else { self.error = Some("Saisissez un autre DPI entre 50 et 64000.".to_owned()); }
+                    }
+                }
+            }
+            Screen::RestoreDpi => {
+                if clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+                    self.dpi = self.original_dpi;
+                    self.dpi_text = format!("{:.0}", self.dpi);
+                    self.dpi_source = "DPI initial rétabli".to_owned();
+                    self.settle_sens(self.base_cm);
                 }
             }
             Screen::ConfirmIntro => {
                 if escape {
-                    self.skip_confirm();
+                    if self.stage == TrialStage::Sensor {
+                        self.sensor_result = "Essai matériel incomplet : DPI initial conservé.".to_owned();
+                        self.screen = Screen::RestoreDpi;
+                    } else { self.screen = Screen::Setup; }
+                } else if self.stage == TrialStage::Initial && chars.contains(&'p') {
+                    self.request_dpi_test = !self.request_dpi_test;
                 } else if clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
-                    let cm = self.confirm_cm[self.confirm_order[self.confirm_slot]];
-                    self.spawn_test_at(cm, TestKind::Confirm, self.train);
-                    self.grab(true);
-                    self.screen = Screen::Playing;
+                    self.launch_trial();
                 }
             }
-            Screen::ConfirmChoice => {
-                if chars.contains(&'a') || is_key_pressed(KeyCode::Left) {
-                    self.accept_confirm(0);
-                } else if chars.contains(&'b') || is_key_pressed(KeyCode::Right) {
-                    self.accept_confirm(1);
-                } else if escape {
-                    self.skip_confirm();
+            Screen::FollowAdvice => {
+                if escape || clicked || chars.contains(&'d') || is_key_pressed(KeyCode::Enter) {
+                    self.screen = Screen::Final;
                 }
             }
             Screen::Final => {
-                if chars.contains(&'s') {
+                if chars.contains(&'d') {
+                    self.screen = Screen::FollowAdvice;
+                } else if chars.contains(&'e') {
+                    self.calibrated_training_cm = Some(self.base_cm);
+                    self.notice = None;
+                    self.screen = Screen::TrainMenu;
+                } else if chars.contains(&'s') {
                     self.save();
                 } else if chars.contains(&'c') {
                     self.copy_result();
@@ -1390,6 +1565,27 @@ impl App {
             Screen::Help => {
                 if escape || clicked || is_key_pressed(KeyCode::F1) || is_key_pressed(KeyCode::Enter) {
                     self.screen = self.help_return;
+                }
+            }
+            Screen::HardwareDpi => {
+                if escape { self.screen = self.dpi_return; }
+                else if chars.contains(&'r') { self.scan_hardware(); }
+                else if !self.dpi_readings.is_empty() {
+                    let len = self.dpi_readings.len();
+                    if is_key_pressed(KeyCode::Right) { self.dpi_index = cycle(self.dpi_index, len, 1); }
+                    if is_key_pressed(KeyCode::Left) { self.dpi_index = cycle(self.dpi_index, len, -1); }
+                    if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+                        let found = &self.dpi_readings[self.dpi_index];
+                        if self.dpi_return == Screen::PhysicalDpi {
+                            self.sensor_text = found.x.to_string();
+                            self.screen = Screen::PhysicalDpi;
+                        } else {
+                            self.dpi_text = found.x.to_string();
+                            self.dpi_source = format!("DPI lu sur {}", found.device);
+                            self.screen = Screen::Setup;
+                        }
+                        self.error = None;
+                    }
                 }
             }
             Screen::DpiMeasure => self.update_dpi_measure(&chars, escape),
@@ -1419,6 +1615,16 @@ impl App {
             self.transfer ^= 1 << self.transfer_row;
             self.save_profile();
         }
+    }
+
+    fn scan_hardware(&mut self) {
+        if self.dpi_reply.is_some() { return; }
+        self.dpi_readings.clear();
+        self.dpi_unavailable.clear();
+        self.dpi_index = 0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.dpi_reply = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(dpi_hid::scan()); });
     }
 
     fn update_dpi_measure(&mut self, chars: &[char], escape: bool) {
@@ -1454,6 +1660,7 @@ impl App {
         } else if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
             if let Some(dpi) = self.measured_dpi() {
                 self.dpi_text = format!("{:.0}", games::likely_dpi(dpi));
+                self.dpi_source = "DPI mesuré sur le tapis (estimation)".to_owned();
                 self.field = 1;
                 self.screen = Screen::Setup;
             }
@@ -1485,21 +1692,28 @@ impl App {
             Screen::Paused => {
                 dim(0.6);
                 self.ui.center("PAUSE", 460.0, 80.0, WHITE_SOFT);
-                self.ui.center("Clic : reprendre  ·  Q : abandonner et revenir au menu", 540.0, 30.0, GREY);
+                let resume = if self.test.as_ref().is_some_and(|t| t.kind == TestKind::Confirm) {
+                    "Clic : recommencer cette manche chronométrée   ·   Q : abandonner"
+                } else { "Clic : reprendre   ·   Q : abandonner" };
+                self.ui.center(resume, 540.0, 30.0, GREY);
             }
             Screen::MainMenu => {
                 self.draw_menu("AIM CALIBRATION", "Sensibilité et entraînement pour vos jeux FPS", MENU, self.menu_sel);
-                if self.pointer_accel {
-                    self.ui.center(
-                        "Accélération Windows activée : décochez « Améliorer la précision du pointeur ».",
-                        910.0,
-                        22.0,
-                        RED,
-                    );
-                }
+                let rect = home_quit_rect();
+                let color = if rect.contains(mouse_position().into()) { ACCENT } else { GREY };
+                draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, Ui::scale(), color);
+                self.ui.center_at("Quitter", rect.x + rect.w * 0.5, 720.0, 25.0, color);
                 self.draw_week_bar();
             }
-            Screen::TrainMenu => self.draw_menu("ENTRAÎNEMENT", "Choisissez un exercice", TRAIN_MENU, self.train_sel),
+            Screen::CalibrationMenu => self.draw_menu("CALIBRAGE", "Quel est votre point de départ ?", CALIBRATION_MENU, self.calibration_sel),
+            Screen::SettingsMenu => self.draw_menu("RÉGLAGES ET AIDE", "", SETTINGS_MENU, self.settings_sel),
+            Screen::TrainMenu => {
+                let subtitle = self.calibrated_training_cm.map_or_else(
+                    || "Choisissez un exercice".to_owned(),
+                    |cm| format!("Choisissez un exercice avec votre réglage de {cm:.1} cm/360°"),
+                );
+                self.draw_menu("ENTRAÎNEMENT", &subtitle, TRAIN_MENU, self.train_sel);
+            }
             Screen::Setup => self.draw_setup(),
             Screen::Crosshair => self.draw_crosshair_screen(),
             Screen::Options => self.draw_options(),
@@ -1509,14 +1723,64 @@ impl App {
             Screen::RoutineSummary => self.draw_routine_summary(),
             Screen::TrainingIntro => self.draw_training_intro(),
             Screen::TrainingResult => self.draw_training_result(),
-            Screen::Intro => self.draw_intro(),
-            Screen::RoundResult => self.draw_round_result(),
             Screen::ConfirmIntro => self.draw_confirm_intro(),
-            Screen::ConfirmChoice => self.draw_confirm_choice(),
+            Screen::PhysicalDpi | Screen::RestoreDpi => {
+                dim(0.85);
+                if self.screen == Screen::RestoreDpi {
+                    self.ui.center(&self.sensor_result, 350.0, 38.0, GOLD);
+                    self.ui.center(&format!("Remettez votre souris à {:.0} DPI puis validez avec Entrée.", self.original_dpi), 480.0, 36.0, WHITE_SOFT);
+                } else {
+                    self.ui.center("Vérification du DPI physique", 245.0, 56.0, ACCENT);
+                    self.ui.center(&format!("DPI de référence : {:.0}. Utilisez un autre palier disponible sur votre souris.", self.original_dpi), 375.0, 32.0, WHITE_SOFT);
+                    self.ui.center("Changez le DPI sur la souris. L pour le lire, ou saisissez la valeur activée.", 445.0, 30.0, GREY);
+                    self.ui.center(&format!("DPI activé : {}_", self.sensor_text), 540.0, 42.0, ACCENT);
+                    self.ui.center("Entrée pour rejouer le même parcours à distance de rotation identique.", 660.0, 28.0, WHITE_SOFT);
+                    self.ui.center("Échap pour passer en gardant le DPI initial.", 730.0, 26.0, GREY);
+                    if let Some(error) = &self.error { self.ui.center(error, 815.0, 26.0, GOLD); }
+                }
+            }
             Screen::Final => self.draw_final(),
+            Screen::FollowAdvice => {
+                dim(0.85);
+                self.ui.center("Analyse du suivi", 260.0, 66.0, ACCENT);
+                if let Some(stats) = &self.session_stats {
+                    self.draw_follow_advice(stats, self.base_cm, true, 400.0);
+                    let mean = |v: &[f32]| if v.is_empty() { "—".to_owned() } else { format!("{:.0} ms", v.iter().sum::<f32>() / v.len() as f32) };
+                    self.ui.center(&format!("Réaction en suivi : {}   ·   Premier geste : {}   ·   Correction avant clic : {}",
+                        mean(&stats.reaction_ms), mean(&stats.first_stroke_ms), mean(&stats.adjustment_ms)), 635.0, 27.0, WHITE_SOFT);
+                    self.ui.center(&format!("Cibles touchées : réaction {}   ·   Du premier mouvement au clic réussi : {}",
+                        mean(&stats.click_reaction_ms), mean(&stats.movement_to_hit_ms)), 685.0, 26.0, WHITE_SOFT);
+                    self.ui.center(&self.reliability, 760.0, 26.0, GREY);
+                    self.ui.center(&self.decision_note, 805.0, 26.0, GOLD);
+                }
+                self.ui.center("Échap pour revenir au résultat", 970.0, 28.0, GREY);
+            }
             Screen::Transfer => self.draw_transfer(),
             Screen::Help => self.draw_help(),
             Screen::DpiMeasure => self.draw_dpi_measure(),
+            Screen::HardwareDpi => {
+                dim(0.85);
+                self.ui.center("Lire le DPI actif", 240.0, 60.0, ACCENT);
+                if self.dpi_reply.is_some() {
+                    self.ui.center("Interrogation des interfaces de souris…", 490.0, 34.0, WHITE_SOFT);
+                    self.ui.center("ROCCAT Kone, Kova[+] ou Pyra : passez au palier DPI voulu dans les 8 secondes.", 550.0, 25.0, GREY);
+                } else if let Some(r) = self.dpi_readings.get(self.dpi_index) {
+                    self.ui.center(&format!("{}   ({}/{})", r.device, self.dpi_index + 1, self.dpi_readings.len()), 380.0, 30.0, GREY);
+                    let axes = match r.y {
+                        Some(y) if y != r.x => format!("X : {} DPI   ·   Y : {y} DPI", r.x),
+                        _ => format!("{} DPI", r.x),
+                    };
+                    self.ui.center(&axes, 500.0, 54.0, ACCENT);
+                    self.ui.center("← → : périphérique   ·   Entrée : utiliser le DPI horizontal", 650.0, 28.0, WHITE_SOFT);
+                } else {
+                    self.ui.center("Aucune lecture de DPI actif disponible.", 420.0, 36.0, WHITE_SOFT);
+                    if let Some(reason) = self.dpi_unavailable.first() {
+                        self.ui.center(reason, 490.0, 28.0, GOLD);
+                    }
+                    self.ui.center("Vérifiez le palier dans le logiciel de la souris ou mesurez-le avec M depuis le calibrage.", 550.0, 26.0, GREY);
+                }
+                self.ui.center("R pour relire après un changement de palier   ·   Échap pour revenir", 910.0, 28.0, GREY);
+            }
         }
         if matches!(self.screen, Screen::Playing | Screen::Paused)
             && let Some(test) = &self.test
@@ -1529,11 +1793,8 @@ impl App {
         aim::draw_crosshair(&self.crosshair);
         let Some(test) = &self.test else { return };
         let label = match test.kind {
-            TestKind::Calibration => {
-                format!("Manche {}/{}  ·  Sensibilité {}", self.round + 1, ROUNDS, slot_name(self.slot))
-            }
             TestKind::Live => "Réglage en direct  ·  visez normalement, sans regarder les chiffres".to_owned(),
-            TestKind::Confirm => format!("Confirmation  ·  Sensibilité {}", slot_name(self.confirm_slot)),
+            TestKind::Confirm => self.trial_label(),
             kind => format!("{}  ·  {}", mode_name(kind), settings_summary(&self.train)),
         };
         self.ui.text(&label, 30.0, 50.0, 28.0, GREY);
@@ -1552,6 +1813,9 @@ impl App {
                     format!("Référence dans {:.0} s", (45.0 - elapsed).max(0.0))
                 }
             }
+            TestKind::Live if test.phase == Phase::Flick => {
+                format!("Gestes mesurés  {}/{}", test.stats.calibration_flicks.min(aim::MIN_CALIBRATION_FLICKS), aim::MIN_CALIBRATION_FLICKS)
+            }
             TestKind::Tracking if test.stats.track_total > 0.0 => {
                 format!("Sur la cible {:.0} %", test.stats.tracking_pct())
             }
@@ -1566,6 +1830,20 @@ impl App {
     fn draw_setup(&self) {
         dim(0.75);
         let ui = &self.ui;
+        if self.from_zero {
+            ui.center("Trouver ma sensibilité en partant de zéro", 210.0, 60.0, ACCENT);
+            ui.center("Vérifiez le DPI indiqué sur votre souris ou dans son logiciel.", 350.0, 32.0, WHITE_SOFT);
+            ui.center(&format!("DPI de la souris     {}_", self.dpi_text), 440.0, 46.0, ACCENT);
+            ui.center("Retour arrière : effacer   ·   L : lire le DPI actif   ·   M : mesurer", 510.0, 28.0, GREY);
+            ui.center(&self.dpi_source, 565.0, 24.0, GREY);
+            ui.center("Visez les cibles, puis suivez la cible mobile. La vitesse s’ajuste pendant le test.", 640.0, 30.0, WHITE_SOFT);
+            ui.center("Trois manches mesurent ensuite vos gestes et vos clics pour retenir un seul réglage.", 695.0, 28.0, GREY);
+            if let Some(error) = &self.error {
+                ui.center(error, 780.0, 28.0, RED);
+            }
+            ui.center("Entrée pour commencer   ·   Échap pour revenir au choix du calibrage", 950.0, 30.0, WHITE_SOFT);
+            return;
+        }
         ui.center(mode_name(self.mode), 200.0, 80.0, ACCENT);
         let subtitle = if self.in_routine {
             "La routine de 10 minutes utilise la sensibilité indiquée ici"
@@ -1635,6 +1913,7 @@ impl App {
             }
             _ => String::new(),
         };
+        ui.center(&format!("{}   ·   L : lecture matérielle", self.dpi_source), 940.0, 24.0, GREY);
         ui.center(&preview, 720.0, 30.0, GOLD);
         if let Some(err) = &self.error {
             ui.center(err, 765.0, 28.0, RED);
@@ -1650,7 +1929,7 @@ impl App {
         let help = match self.mode {
             TestKind::Calibration => [
                 "Entrée : 40 s de flick puis 24 s de tracking. La sensibilité change toute seule selon vos dépassements et votre suivi.".to_owned(),
-                format!("C : l'autre méthode, {ROUNDS} manches où vous choisissez entre deux sensibilités."),
+                "C : mesurer directement trois réglages autour de votre sensibilité actuelle.".to_owned(),
             ],
             _ => [
                 "L'entraînement utilise exactement la sensibilité indiquée ci-dessus.".to_owned(),
@@ -1660,91 +1939,38 @@ impl App {
         ui.center(&help[0], 820.0, 26.0, GREY);
         ui.center(&help[1], 856.0, 26.0, GREY);
         let footer = if self.mode == TestKind::Calibration {
-            "↑ ↓ : champ  ·  ← → : jeu  ·  Entrée : réglage en direct  ·  C : comparaison en manches  ·  H : aide  ·  M : DPI  ·  Échap : menu"
+            "↑ ↓ : champ  ·  ← → : jeu  ·  Entrée : réglage en direct  ·  C : comparaison en manches  ·  H : aide  ·  M : DPI  ·  Échap : retour"
         } else {
-            "↑ ↓ : champ  ·  ← → : jeu  ·  Entrée : continuer  ·  H / F1 : aide  ·  M : mesurer le DPI  ·  Échap : menu principal"
+            "↑ ↓ : champ  ·  ← → : jeu  ·  Entrée : continuer  ·  H / F1 : aide  ·  M : mesurer le DPI  ·  Échap : exercices"
         };
         ui.center(footer, 1020.0, 24.0, GREY);
     }
 
-    fn draw_intro(&self) {
-        dim(0.65);
-        let ui = &self.ui;
-        ui.center(&format!("Manche {} / {}", self.round + 1, ROUNDS), 380.0, 40.0, GREY);
-        ui.center(&format!("Sensibilité {}", slot_name(self.slot)), 490.0, 100.0, ACCENT);
-        ui.center(
-            &format!("{FLICK_TARGETS} cibles rouges à éliminer, puis {TRACK_DURATION:.0} s à suivre la cible orange"),
-            580.0,
-            30.0,
-            WHITE_SOFT,
-        );
-        ui.center("Cliquez pour commencer", 680.0, 36.0, GOLD);
-        ui.center("Échap : retour au menu", 1020.0, 24.0, GREY);
-    }
-
-    fn draw_round_result(&self) {
-        dim(0.75);
-        let ui = &self.ui;
-        ui.center(&format!("Manche {} / {} — résultats", self.round + 1, ROUNDS), 160.0, 50.0, WHITE_SOFT);
-
-        let scores: Vec<f32> = self.results.iter().map(|r| r.as_ref().map_or(0.0, Stats::score)).collect();
-        let best = if scores[0] >= scores[1] { 0 } else { 1 };
-        for slot in 0..2 {
-            let Some(stats) = &self.results[slot] else { continue };
-            let cx = screen_width() / 2.0 + (slot as f32 * 2.0 - 1.0) * 360.0 * Ui::scale();
-            let color = if slot == best { GOLD } else { WHITE_SOFT };
-            ui.center_at(&format!("Sensibilité {}", slot_name(slot)), cx, 290.0, 56.0, color);
-            ui.center_at(&format!("{:.1} cm/360°", self.cm(self.order[slot])), cx, 350.0, 32.0, ACCENT);
-            let lines = [
-                format!("Précision : {:.0} %", stats.accuracy() * 100.0),
-                format!("Temps moyen par cible : {:.0} ms", stats.avg_flick_ms()),
-                format!("Tracking : {:.0} % du temps sur la cible", stats.tracking_pct()),
-            ];
-            for (i, line) in lines.iter().enumerate() {
-                ui.center_at(line, cx, 430.0 + i as f32 * 46.0, 28.0, GREY);
-            }
-            ui.center_at(&format!("Score : {:.0}", stats.score()), cx, 600.0, 44.0, color);
-            if slot == best {
-                ui.center_at("Meilleur score", cx, 650.0, 26.0, GOLD);
-            }
-        }
-
-        ui.center("Laquelle vous a semblé la plus naturelle et contrôlée ?", 780.0, 34.0, WHITE_SOFT);
-        ui.center("Le score est indicatif : fiez-vous aussi à votre ressenti.", 825.0, 26.0, GREY);
-        ui.center(
-            "A ou ← : garder A  ·  B ou → : garder B  ·  R : rejouer la manche  ·  Échap : menu",
-            900.0,
-            28.0,
-            GOLD,
-        );
+    fn trial_label(&self) -> String {
+        let label = match self.stage {
+            TrialStage::Initial => "Mesure",
+            TrialStage::Replay => "Départage sur un second parcours",
+            TrialStage::Sensor => "Vérification du DPI",
+        };
+        format!("{label}  {}/{}", self.confirm_slot + 1, self.confirm_order.len())
     }
 
     fn draw_confirm_intro(&self) {
         dim(0.7);
         let ui = &self.ui;
-        ui.center("Confirmation à l'aveugle", 300.0, 48.0, GREY);
-        ui.center(&format!("Sensibilité {}", slot_name(self.confirm_slot)), 430.0, 90.0, ACCENT);
-        ui.center("10 cibles. Vous ne voyez pas le chiffre.", 540.0, 32.0, WHITE_SOFT);
-        ui.center("Ensuite vous direz laquelle des deux était la plus naturelle.", 590.0, 28.0, GREY);
-        ui.center("Cliquez pour commencer", 720.0, 36.0, GOLD);
-        ui.center("Échap : garder le réglage trouvé, sans confirmer", 1020.0, 24.0, GREY);
-    }
-
-    fn draw_confirm_choice(&self) {
-        dim(0.75);
-        let ui = &self.ui;
-        ui.center("Laquelle était la plus naturelle ?", 180.0, 48.0, WHITE_SOFT);
-        for slot in 0..2 {
-            let stats = self.confirm_stats[slot].as_ref();
-            let cx = screen_width() / 2.0 + (slot as f32 * 2.0 - 1.0) * 360.0 * Ui::scale();
-            ui.center_at(&format!("Sensibilité {}", slot_name(slot)), cx, 340.0, 56.0, ACCENT);
-            let accuracy = stats.map(|item| item.accuracy() * 100.0).unwrap_or(0.0);
-            let time = stats.map(|item| item.avg_flick_ms()).unwrap_or(0.0);
-            ui.center_at(&format!("Précision : {accuracy:.0} %"), cx, 430.0, 28.0, GREY);
-            ui.center_at(&format!("Temps moyen : {time:.0} ms"), cx, 476.0, 28.0, GREY);
+        ui.center("Mesure automatique", 310.0, 70.0, ACCENT);
+        ui.center(&self.trial_label(), 420.0, 48.0, WHITE_SOFT);
+        ui.center("Touchez les cibles puis accompagnez la boule jusqu’au bilan de la manche.", 515.0, 30.0, WHITE_SOFT);
+        ui.center("Les manches s'enchaînent. Gardez le même DPI jusqu'au bilan.", 580.0, 28.0, GREY);
+        if self.stage == TrialStage::Initial {
+            let toggle = if self.request_dpi_test { "P : essai matériel demandé, même sans signal de granularité" }
+                else { "P : demander aussi un essai avec un autre DPI physique" };
+            ui.center(toggle, 735.0, 24.0, GREY);
         }
-        ui.center("Le score ne dit pas laquelle est la bonne. Fiez-vous au ressenti.", 700.0, 26.0, GREY);
-        ui.center("A ou ← : garder A  ·  B ou → : garder B  ·  Échap : garder le réglage trouvé", 800.0, 28.0, GOLD);
+        if let Some(error) = &self.error {
+            ui.center(error, 660.0, 26.0, GOLD);
+        }
+        ui.center("Entrée ou clic pour commencer   ·   Échap pour revenir aux réglages", 810.0, 28.0, GREY);
     }
 
     fn draw_routine_rest(&self) {
@@ -1761,17 +1987,15 @@ impl App {
     fn draw_final(&self) {
         dim(0.8);
         let ui = &self.ui;
-        let mult = self.final_mult();
-        let cm = self.cm(mult);
-        ui.center("Votre sensibilité idéale", 150.0, 44.0, GREY);
+        let cm = self.base_cm;
+        let dpi = self.dpi;
+        let game = &GAMES[self.game];
+        ui.center("Réglage recommandé", 150.0, 44.0, GREY);
         ui.center(&format!("{cm:.1} cm / 360°"), 250.0, 100.0, ACCENT);
         ui.center(
             &format!(
-                "{:.1} pouces / 360°  ·  {:.0} DPI  ·  vertical ×{:.2}  ·  visée ×{:.2}",
-                cm / 2.54,
-                self.dpi,
-                self.v_ratio,
-                self.ads_ratio
+                "{}   ·   {dpi:.0} DPI   ·   sensibilité {:.4}",
+                game.name, games::sens_for(game.yaw, cm, dpi)
             ),
             310.0,
             30.0,
@@ -1808,43 +2032,19 @@ impl App {
         let right = screen_width() / 2.0 + 180.0 * Ui::scale();
         for (i, game) in GAMES.iter().enumerate() {
             let y = games_top + i as f32 * 46.0;
-            let sens = games::sens_for(game.yaw, cm, self.dpi);
+            let sens = games::sens_for(game.yaw, cm, dpi);
             let color = if i == self.game { GOLD } else { WHITE_SOFT };
             ui.text(game.name, left, y, 32.0, color);
             ui.text(&format!("{sens:.3}"), right, y, 32.0, color);
-            ui.text(&format!("eDPI {:.0}", sens * self.dpi), right + 140.0 * Ui::scale(), y, 24.0, GREY);
+            ui.text(&format!("eDPI {:.0}", sens * dpi), right + 140.0 * Ui::scale(), y, 24.0, GREY);
         }
 
-        let mut y = games_top + GAMES.len() as f32 * 46.0 + 24.0;
-        if !(0.53..=1.47).contains(&mult) {
-            ui.center(
-                "Résultat en bord de plage : appuyez sur R pour relancer à partir de cette valeur et aller plus loin.",
-                y,
-                26.0,
-                RED,
-            );
-            y += 40.0;
-        }
-        ui.center(
-            &format!(
-                "League of Legends n'est pas un FPS. Vitesse du pointeur Windows : {}/20. 10 est le milieu.",
-                self.pointer_speed
-            ),
-            y + 10.0,
-            24.0,
-            GREY,
-        );
-        ui.center(
-            "désactivez « Améliorer la précision du pointeur », et réglez la vitesse en jeu à votre confort.",
-            y + 44.0,
-            24.0,
-            GREY,
-        );
+        ui.center(&self.sensor_result, 865.0, 26.0, GOLD);
         if let Some(notice) = &self.notice {
             ui.center(notice, 920.0, 26.0, ACCENT);
         }
         ui.center(
-            "Cette sensibilité est pré-remplie pour les entraînements Flick et Tracking du menu principal.",
+            "D pour analyser le suivi et les DPI   ·   E pour vous entraîner avec ce réglage.",
             970.0,
             24.0,
             GREY,
@@ -1883,8 +2083,13 @@ impl App {
             ui.center_at(desc, cx, top + rect.h / s * 0.78, 20.0, GREY);
         }
 
+        let footer = if self.screen == Screen::MainMenu {
+            "↑ ↓ ou souris pour choisir   ·   Entrée ou clic pour ouvrir   ·   F1 pour l'aide   ·   Échap pour quitter"
+        } else {
+            "↑ ↓ ou souris pour choisir   ·   Entrée ou clic pour ouvrir   ·   Échap pour revenir"
+        };
         ui.center(
-            "↑ ↓ ou souris : choisir  ·  Entrée ou clic : valider  ·  F11 : plein écran  ·  Échap : retour",
+            footer,
             1030.0,
             24.0,
             GREY,
@@ -2137,6 +2342,41 @@ impl App {
         );
     }
 
+    fn draw_follow_advice(&self, stats: &Stats, cm: f32, calibrated: bool, top: f32) {
+        let ui = &self.ui;
+        ui.center(&format!("{} segments mesurés   ·   {} en retard   ·   {} en dépassement",
+            stats.follow_samples, stats.slow_samples, stats.fast_samples), top, 26.0, WHITE_SOFT);
+        let Some(factor) = stats.tracking_sensitivity_factor().or(calibrated.then_some(1.0)) else {
+            ui.center("Suivez activement la boule sur au moins 8 segments pour obtenir un conseil.", top + 44.0, 26.0, GREY);
+            return;
+        };
+        let suggested_cm = if calibrated { cm } else { cm / factor };
+        let message = if calibrated {
+            format!("Réglage issu du calibrage : {cm:.1} cm/360°.")
+        } else if factor > 1.0 {
+            format!("Retards répétés : essayez +5 % de sensibilité, soit {suggested_cm:.1} cm/360°.")
+        } else if factor < 1.0 {
+            format!("Dépassements répétés : essayez −5 % de sensibilité, soit {suggested_cm:.1} cm/360°.")
+        } else {
+            format!("Pas de biais dominant : conservez {cm:.1} cm/360°.")
+        };
+        ui.center(&message, top + 44.0, 28.0, GOLD);
+        let finer = !calibrated && stats.try_finer_dpi() && self.dpi <= 32000.0;
+        let dpi = if finer { self.dpi * 2.0 } else { self.dpi };
+        let dpi_note = if calibrated { self.sensor_result.clone() } else if finer {
+            format!("Petites corrections souvent limitées à un pas du capteur : essayez {dpi:.0} DPI.")
+        } else if stats.fine_windows < 30 {
+            format!("Peu de corrections fines observées : gardez {dpi:.0} DPI pour le prochain essai.")
+        } else {
+            format!("Les corrections observées ne justifient pas de changer vos {dpi:.0} DPI.")
+        };
+        ui.center(&dpi_note, top + 88.0, 26.0, WHITE_SOFT);
+        let game = GAMES.get(self.game).unwrap_or(&GAMES[0]);
+        let sens = games::sens_for(game.yaw, suggested_cm, dpi);
+        ui.center(&format!("{}   ·   {dpi:.0} DPI   ·   sensibilité {sens:.4}   ·   {suggested_cm:.1} cm/360°", game.name),
+            top + 132.0, 28.0, ACCENT);
+    }
+
     fn draw_training_result(&self) {
         dim(0.8);
         let ui = &self.ui;
@@ -2250,7 +2490,11 @@ impl App {
         for (i, line) in lines.iter().enumerate() {
             ui.center(line, 500.0 + i as f32 * 32.0, 26.0, WHITE_SOFT);
         }
-        ui.center(tip, 860.0, 24.0, GREY);
+        if self.mode == TestKind::Tracking {
+            self.draw_follow_advice(stats, self.train_cm, false, 590.0);
+        } else {
+            ui.center(tip, 860.0, 24.0, GREY);
+        }
         ui.center("Entrée ou R : rejouer  ·  Échap : menu principal", 1020.0, 28.0, GOLD);
         if let Some(replay) = &self.worst_miss {
             let scale = Ui::scale();
@@ -2402,6 +2646,7 @@ impl App {
         let ui = &self.ui;
         let (ref_name, _) = MEASURE_REFS[self.measure_ref];
         ui.center("Mesurer le DPI de votre souris", 140.0, 60.0, ACCENT);
+        ui.center("L : tenter une lecture directe du DPI actif", 190.0, 26.0, GREY);
 
         let left = screen_width() / 2.0 - 640.0 * Ui::scale();
         ui.text("1.  Objet de longueur connue :", left, 250.0, 30.0, WHITE_SOFT);
@@ -2478,6 +2723,11 @@ fn draw_samples(samples: &[f32], left: f32, base: f32, width: f32, height: f32) 
     draw_circle(x(last), y(samples[last]), 4.0, WHITE_SOFT);
 }
 
+fn home_quit_rect() -> Rect {
+    let scale = Ui::scale();
+    Rect::new(screen_width() * 0.5 - 90.0 * scale, 681.0 * scale, 180.0 * scale, 58.0 * scale)
+}
+
 fn menu_rect(item: usize, count: usize) -> Rect {
     let s = Ui::scale();
     let h = if count > 9 { 58.0 } else if count > 6 { 72.0 } else { 92.0 };
@@ -2500,8 +2750,88 @@ fn ago(time: f64) -> String {
     }
 }
 
-fn slot_name(slot: usize) -> &'static str {
-    if slot == 0 { "A" } else { "B" }
+fn explain_selection(chosen: [f32; 6], rival: [f32; 6]) -> String {
+    let labels = ["précision des clics", "suivi actif", "vitesse du geste", "contrôle du geste", "placement des clics", "régularité"];
+    let score: f32 = chosen.iter().sum();
+    let other: f32 = rival.iter().sum();
+    let comparison = format!("Sensibilité retenue {score:.1}/100 · concurrente {other:.1}/100");
+    if (score - other).abs() <= 3.0 {
+        return format!("{comparison} · écart trop faible pour conclure à un avantage net.");
+    }
+    let i = (0..labels.len()).max_by(|&a, &b| (chosen[a] - rival[a]).total_cmp(&(chosen[b] - rival[b]))).unwrap();
+    format!("{comparison} · principal avantage : {} (+{:.1} pts).", labels[i], chosen[i] - rival[i])
+}
+
+fn replay_winner(pair: [usize; 2], initial: [f32; 3], replay: [f32; 3]) -> (usize, bool, f32) {
+    let [a, b] = pair;
+    let first = initial[a] - initial[b];
+    let second = replay[a] - replay[b];
+    let delta = (first + second) * 0.5;
+    let best = if delta.abs() <= 3.0 && pair.contains(&0) { 0 } else if delta >= 0.0 { a } else { b };
+    (best, delta.abs() > 3.0 && first * second > 0.0, delta.abs())
+}
+
+fn winning_trial(scores: [f32; 3]) -> usize {
+    let best_variant = if scores[1] >= scores[2] { 1 } else { 2 };
+    if scores[best_variant] > scores[0] + 3.0 { best_variant } else { 0 }
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+
+    #[test]
+    fn small_differences_keep_the_adaptive_setting() {
+        assert_eq!(winning_trial([70.0, 73.0, 68.0]), 0);
+        assert_eq!(winning_trial([70.0, 75.0, 80.0]), 2);
+    }
+
+    #[test]
+    fn ranking_rewards_more_precise_clicks_and_better_tracking() {
+        let mut stats = Stats {
+            hits: 8, shots: 8, traces: 8, follow_samples: 10,
+            flick_ms: vec![550.0; 8], movement_to_hit_ms: vec![300.0; 8], track_total: 8.0, track_on: 6.0,
+            impacts: vec![(0.2, 0.1); 8], ..Stats::default()
+        };
+        let precise = stats.trial_score().unwrap();
+        stats.flick_ms = vec![900.0; 8];
+        stats.click_reaction_ms = vec![600.0; 8];
+        assert_eq!(stats.trial_score().unwrap(), precise);
+        stats.shots = 15;
+        stats.track_on = 3.0;
+        stats.impacts.push((8.0, -6.0));
+        assert!(stats.trial_score().unwrap() < precise);
+    }
+
+    #[test]
+    fn replay_excludes_the_eliminated_candidate_and_marks_disagreement() {
+        let (best, stable, _) = replay_winner([1, 2], [60.0, 77.0, 76.0], [99.0, 72.0, 79.0]);
+        assert_eq!(best, 2);
+        assert!(!stable);
+        assert_eq!(replay_winner([0, 2], [77.0, 55.0, 79.0], [76.0, 55.0, 78.0]).0, 0);
+        assert!(replay_winner([1, 2], [60.0, 77.0, 75.0], [60.0, 82.0, 76.0]).1);
+    }
+
+    #[test]
+    fn changing_physical_dpi_preserves_rotation_for_equal_hand_travel() {
+        let cm = 35.0;
+        let turn = |dpi| games::deg_per_count(cm, dpi) * (10.0 * dpi / 2.54);
+        assert!((turn(800.0) - turn(1600.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn report_identifies_the_actual_score_advantage() {
+        let baseline = [25.0, 20.0, 8.0, 7.0, 3.0, 3.0];
+        let mut winner = baseline;
+        winner[1] += 5.0;
+        assert!(explain_selection(winner, baseline).contains("suivi actif (+5.0 pts)"));
+        assert!(explain_selection(baseline, baseline).contains("écart trop faible"));
+    }
+
+    #[test]
+    fn inactive_trials_cannot_win() {
+        assert!(Stats::default().trial_score().is_none());
+    }
 }
 
 fn dim(alpha: f32) {

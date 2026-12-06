@@ -7,8 +7,20 @@ pub const ADS_ZOOM: f32 = 1.5;
 pub const FLICK_TARGETS: u32 = 12;
 pub const TRACK_DURATION: f32 = 8.0;
 const TARGET_DIST: f32 = 12.0;
-/// Vitesse de base de la cible de tracking, en degrés par seconde (multipliée selon `SPEEDS`).
-const TRACK_BASE_SPEED: (f32, f32) = (18.0, 42.0);
+// Le parcours alterne traversées horizontales, verticales et diagonales.
+fn track_destination(sector: usize, half: f32, vertical: bool, radius: f32) -> Vec2 {
+    if !vertical {
+        return vec2(if sector % 2 == 0 { half * radius } else { -half * radius }, 5.0);
+    }
+    let order = [0, 4, 1, 5, 2, 6, 3, 7];
+    let angle = order[sector % 8] as f32 * std::f32::consts::FRAC_PI_4;
+    let height = (half * 0.55).min(26.0);
+    vec2(angle.cos() * half * radius, height - 4.0 + angle.sin() * height * radius)
+}
+
+fn follow_credit(grace: f32, gaze: Vec2, travel: Vec2, dt: f32) -> f32 {
+    if gaze.dot(travel) > 0.0 { 0.15 } else { (grace - dt).max(0.0) }
+}
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum TestKind {
@@ -28,7 +40,7 @@ pub enum TestKind {
     Peek,
     /// Flick qui s'arrête quand le niveau récent est retrouvé.
     Warmup,
-    /// Dix cibles, pour comparer à l'aveugle la sensibilité trouvée et une variante.
+    /// Manche à réglage fixe pour comparer à l'aveugle la sensibilité trouvée et une variante.
     Confirm,
     /// Le viseur dérive, puis une cible apparaît : il faut corriger en plein mouvement.
     Duel,
@@ -38,11 +50,11 @@ pub enum TestKind {
 
 /// Rayon de la cible (à 12 m).
 pub const SIZES: &[(&str, f32)] = &[
-    ("Très grande", 0.6),
-    ("Grande", 0.45),
-    ("Normale", 0.35),
-    ("Petite", 0.25),
-    ("Minuscule", 0.16),
+    ("Très grande", 0.30),
+    ("Grande", 0.225),
+    ("Normale", 0.175),
+    ("Petite", 0.0875),
+    ("Minuscule", 0.04),
 ];
 /// Multiplicateur de vitesse de la cible de tracking.
 pub const SPEEDS: &[(&str, f32)] = &[("Lente", 0.6), ("Normale", 1.0), ("Rapide", 1.5), ("Très rapide", 2.1)];
@@ -79,7 +91,7 @@ impl Settings {
             motion: [0, 0, 1, 2][p],
             lifetime: [0, 0, 2, 3][p],
             zone: [0, 1, 1, 2][p],
-            vertical: p >= 2,
+            vertical: true,
             humanoid: p >= 2,
             duration,
         }
@@ -116,8 +128,66 @@ fn target_at(yaw: f32, pitch: f32) -> Vec3 {
     EYE + direction(yaw, pitch) * TARGET_DIST
 }
 
+/// Nombre minimal de gestes dirigés avant de proposer une comparaison à l'aveugle.
+pub const MIN_CALIBRATION_FLICKS: u32 = 5;
+
+fn directed_flick(reach: f32, distance: f32) -> bool {
+    reach * distance >= 0.6
+}
+
+/// Regroupe les déplacements reçus par image en fenêtres de 50 ms.
+#[derive(Default)]
+struct FineMotion {
+    elapsed: f32,
+    counts: Vec2,
+}
+
+impl FineMotion {
+    fn observe(&mut self, counts: Vec2, dt: f32, step: Vec2, radius: f32, stats: &mut Stats) {
+        let mut left = dt;
+        while left > 0.000001 {
+            let part = left.min(0.05 - self.elapsed);
+            self.counts += counts.abs() * (part / dt);
+            self.elapsed += part;
+            left -= part;
+            if self.elapsed >= 0.049999 {
+                let active = self.counts.max_element() >= 0.5;
+                if active {
+                    stats.fine_windows += 1;
+                    // Évaluer les axes qui contribuent réellement au geste.
+                    if [(self.counts.x, step.x), (self.counts.y, step.y)].iter()
+                        .any(|&(n, angle)| n >= self.counts.max_element() * 0.5 && n <= 4.01 && angle > radius * 0.05)
+                    {
+                        stats.coarse_steps += 1;
+                    }
+                }
+                *self = Self::default();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PursuitOnset {
+    elapsed: f32,
+    progress: f32,
+    started: bool,
+}
+
+impl PursuitOnset {
+    fn advance(&mut self, gaze: Vec2, travel: Vec2, dt: f32) -> Option<f32> {
+        if self.started { return None; }
+        self.elapsed += dt;
+        self.progress = (self.progress + gaze.dot(travel.normalize_or_zero())).max(0.0);
+        if self.progress < 0.6 { return None; }
+        self.started = true;
+        Some(self.elapsed * 1000.0)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Stats {
+    pub calibration_flicks: u32,
     pub shots: u32,
     pub hits: u32,
     pub headshots: u32,
@@ -126,8 +196,18 @@ pub struct Stats {
     /// Cibles de flick disparues avant d'avoir été touchées.
     pub expired: u32,
     pub flick_ms: Vec<f32>,
+    pub click_reaction_ms: Vec<f32>,
+    pub movement_to_hit_ms: Vec<f32>,
     pub track_on: f32,
     pub track_total: f32,
+    pub follow_samples: u32,
+    pub slow_samples: u32,
+    pub fast_samples: u32,
+    pub fine_windows: u32,
+    pub reaction_ms: Vec<f32>,
+    pub first_stroke_ms: Vec<f32>,
+    pub adjustment_ms: Vec<f32>,
+    pub coarse_steps: u32,
     /// Sommes des mesures de trajectoire, divisées par `traces`.
     pub overshoot: f32,
     pub tremor: f32,
@@ -146,6 +226,45 @@ pub struct Stats {
 }
 
 impl Stats {
+    pub fn trial_score(&self) -> Option<f32> {
+        Some(self.trial_components()?.iter().sum())
+    }
+
+    pub fn trial_components(&self) -> Option<[f32; 6]> {
+        if self.hits < 5 || self.traces < 4 || self.follow_samples < 4 {
+            return None;
+        }
+        let spread = Self::time_spread(&self.movement_to_hit_ms)?;
+        let movement = self.movement_to_hit_ms.iter().sum::<f32>() / self.movement_to_hit_ms.len() as f32;
+        let latency = 600.0 / (600.0 + movement);
+        let correction = self.adjustment_ms.iter().sum::<f32>() / self.adjustment_ms.len().max(1) as f32;
+        let control = 1.0 / (1.0 + self.avg_overshoot() / 2.0 + self.avg_tremor() + correction / 500.0);
+        let consistency = 300.0 / (300.0 + spread);
+        let mean_error = self.impacts.iter().map(|(x, y)| x.hypot(*y)).sum::<f32>()
+            / self.impacts.len().max(1) as f32;
+        let placement = 1.0 / (1.0 + mean_error / 2.0);
+        Some([35.0 * self.accuracy(), 30.0 * self.tracking_pct() / 100.0,
+            15.0 * latency, 10.0 * control, 5.0 * placement, 5.0 * consistency])
+    }
+
+    pub fn tracking_sensitivity_factor(&self) -> Option<f32> {
+        if self.follow_samples < 8 {
+            return None;
+        }
+        let majority = self.follow_samples as f32 * 0.65;
+        Some(if self.slow_samples as f32 >= majority {
+            1.05
+        } else if self.fast_samples as f32 >= majority {
+            0.95
+        } else {
+            1.0
+        })
+    }
+
+    pub fn try_finer_dpi(&self) -> bool {
+        self.fine_windows >= 30 && self.coarse_steps as f32 >= self.fine_windows as f32 * 0.5
+    }
+
     pub fn accuracy(&self) -> f32 {
         if self.shots == 0 {
             0.0
@@ -185,10 +304,14 @@ impl Stats {
 
     /// Écart entre le quart des flicks les plus rapides et le quart des plus lents.
     pub fn spread_ms(&self) -> Option<f32> {
-        if self.flick_ms.len() < 4 {
+        Self::time_spread(&self.flick_ms)
+    }
+
+    fn time_spread(samples: &[f32]) -> Option<f32> {
+        if samples.len() < 4 {
             return None;
         }
-        let mut times = self.flick_ms.clone();
+        let mut times = samples.to_vec();
         times.sort_by(f32::total_cmp);
         let quarter = (times.len() / 4).max(1);
         let fast = times[..quarter].iter().sum::<f32>() / quarter as f32;
@@ -316,22 +439,26 @@ pub struct AimTest {
     flick_side: f32,
     flick_span: f32,
     flick_sample: bool,
+    fine_motion: FineMotion,
+    onset: PursuitOnset,
+    tracking_seed: u64,
     live_window: f32,
     live_on: f32,
-    live_aim0: f32,
-    live_tgt0: f32,
+    live_aim0: Vec2,
+    live_tgt0: Vec2,
     pub live_path: Vec<f32>,
     flick_time_left: f32,
     target_yaw: f32,
     target_pitch: f32,
     target_spawn: f64,
+    spawn_aim: Vec2,
+    flick_started: Option<f64>,
     flick_left: u32,
     drift_vel: f32,
-    track_vel: f32,
-    track_pitch_vel: f32,
-    track_switch_in: f32,
+    track_goal: Vec2,
+    track_sector: usize,
+    follow_grace: f32,
     track_left: f32,
-    track_clock: f32,
     bots: [(f32, f32); 2],
     active: usize,
     hidden_until: f64,
@@ -389,26 +516,30 @@ impl AimTest {
             flick_side: 0.0,
             flick_span: 0.0,
             flick_sample: false,
+            fine_motion: FineMotion::default(),
+            onset: PursuitOnset::default(),
+            tracking_seed: 0x71AC,
             live_window: 0.0,
             live_on: 0.0,
-            live_aim0: 0.0,
-            live_tgt0: 0.0,
+            live_aim0: Vec2::ZERO,
+            live_tgt0: Vec2::ZERO,
             live_path: Vec::new(),
             flick_time_left: if kind == TestKind::Live { 40.0 } else { settings.duration_secs() },
             target_yaw: 0.0,
             target_pitch: 0.0,
             target_spawn: get_time(),
+            spawn_aim: Vec2::ZERO,
+            flick_started: None,
             flick_left: FLICK_TARGETS,
             drift_vel: 0.0,
-            track_vel: 0.0,
-            track_pitch_vel: 0.0,
-            track_switch_in: 0.0,
+            track_goal: Vec2::ZERO,
+            track_sector: 0,
+            follow_grace: 0.0,
             track_left: match kind {
-                TestKind::Calibration => TRACK_DURATION,
+                TestKind::Calibration | TestKind::Confirm => TRACK_DURATION,
                 TestKind::Live => 24.0,
                 _ => settings.duration_secs(),
             },
-            track_clock: 0.0,
             bots: [(0.0, 5.0), (20.0, 5.0)],
             active: 0,
             hidden_until: 0.0,
@@ -442,8 +573,8 @@ impl AimTest {
             test.flick_time_left = 180.0;
         }
         if kind == TestKind::Confirm {
-            test.flick_left = 10;
-            test.flick_time_left = 45.0;
+            test.flick_left = 8;
+            test.flick_time_left = 25.0;
         }
         if kind == TestKind::Live {
             test.live_path.push(1.0);
@@ -459,6 +590,15 @@ impl AimTest {
             _ => test.spawn_flick(),
         }
         test
+    }
+
+    pub fn configure_trial(&mut self, seed: u64, short: bool) {
+        self.tracking_seed = seed ^ 0x71AC;
+        if short {
+            self.flick_left = 6;
+            self.track_left = 6.0;
+            self.flick_time_left = 20.0;
+        }
     }
 
     pub fn elapsed(&self) -> f32 {
@@ -489,23 +629,29 @@ impl AimTest {
     }
 
     fn start_tracking(&mut self) {
+        if self.kind == TestKind::Confirm {
+            macroquad::rand::srand(self.tracking_seed);
+        }
         self.phase = Phase::TrackWait;
         self.target_yaw = 0.0;
         self.target_pitch = 5.0;
         self.live_window = 0.0;
-        self.live_on = 0.0;
-        self.live_aim0 = self.yaw;
-        self.live_tgt0 = 0.0;
-        if self.strafe_track() {
-            let mult = SPEEDS[self.settings.speed].1;
-            self.track_vel = 34.0 * mult * Self::random_sign();
-            self.track_switch_in = gen_range(0.28, 0.55);
-            self.target_pitch = 5.0;
-        }
+        self.track_sector = gen_range(0, 8);
+        self.next_track_goal();
     }
 
-    fn strafe_track(&self) -> bool {
-        matches!(self.kind, TestKind::Tracking | TestKind::Live | TestKind::Calibration)
+    fn next_track_goal(&mut self) {
+        self.onset = PursuitOnset::default();
+        self.track_sector = (self.track_sector + 1) % 8;
+        self.track_goal = track_destination(self.track_sector, self.settings.yaw_half(),
+            self.settings.vertical, gen_range(0.78, 1.0));
+    }
+
+    fn reset_track_window(&mut self) {
+        self.live_window = 0.0;
+        self.live_on = 0.0;
+        self.live_aim0 = vec2(self.yaw, self.pitch);
+        self.live_tgt0 = vec2(self.target_yaw, self.target_pitch);
     }
 
     fn begin_duel(&mut self) {
@@ -575,6 +721,8 @@ impl AimTest {
         }
         let drift = MOTIONS[self.settings.motion].1;
         self.drift_vel = if gen_range(0.0f32, 1.0) < 0.5 { drift } else { -drift };
+        self.spawn_aim = vec2(self.yaw, self.pitch);
+        self.flick_started = None;
         self.target_spawn = get_time();
         self.begin_trace();
     }
@@ -708,8 +856,16 @@ impl AimTest {
         self.zoomed = zoomed;
         let ads = if zoomed { self.ads_ratio } else { 1.0 };
         let y_sign = if self.invert_y { 1.0 } else { -1.0 };
+        let previous_aim = vec2(self.yaw, self.pitch);
         self.yaw += counts.x * self.deg_per_count * ads;
         self.pitch = (self.pitch + y_sign * counts.y * self.deg_per_count * self.v_ratio * ads).clamp(-89.0, 89.0);
+
+        if self.kind == TestKind::Confirm && self.phase == Phase::Flick && self.flick_started.is_none() {
+            let axis = (vec2(self.target_yaw, self.target_pitch) - self.spawn_aim).normalize_or_zero();
+            if (vec2(self.yaw, self.pitch) - self.spawn_aim).dot(axis) >= 0.6 {
+                self.flick_started = Some(get_time());
+            }
+        }
 
         match self.phase {
             Phase::Hidden => {
@@ -743,15 +899,20 @@ impl AimTest {
                             self.remember_miss();
                         }
                         self.analyze_trace();
-                        if self.kind == TestKind::Live && self.flick_sample {
+                        if self.kind == TestKind::Live {
                             self.adapt_flick();
                         }
                         if hit {
-                            self.stats.flick_ms.push(((get_time() - self.target_spawn) * 1000.0) as f32);
+                            let hit_time = get_time();
+                            self.stats.flick_ms.push(((hit_time - self.target_spawn) * 1000.0) as f32);
+                            if let Some(started) = self.flick_started.take() {
+                                self.stats.click_reaction_ms.push(((started - self.target_spawn) * 1000.0) as f32);
+                                self.stats.movement_to_hit_ms.push(((hit_time - started) * 1000.0) as f32);
+                            }
                             self.flick_left = self.flick_left.saturating_sub(1);
                             match self.kind {
                                 TestKind::Calibration if self.flick_left == 0 => self.start_tracking(),
-                                TestKind::Confirm if self.flick_left == 0 => self.phase = Phase::Done,
+                                TestKind::Confirm if self.flick_left == 0 => self.start_tracking(),
                                 TestKind::Reflex => self.begin_reflex_wait(),
                                 TestKind::Switching => {
                                     self.active = 1 - self.active;
@@ -775,97 +936,48 @@ impl AimTest {
                 }
             }
             Phase::TrackWait => {
-                if self.aiming_at_target() {
+                self.live_window += dt;
+                if self.aiming_at_target() || (matches!(self.kind, TestKind::Live | TestKind::Confirm) && self.live_window >= 4.0) {
                     self.phase = Phase::Track;
-                    self.track_switch_in = 0.0;
-                    self.live_window = 0.0;
-                    self.live_on = 0.0;
-                    self.live_aim0 = self.yaw;
-                    self.live_tgt0 = self.target_yaw;
-                } else if self.kind == TestKind::Live {
-                    self.live_window += dt;
-                    if self.live_window > 4.0 {
-                        self.phase = Phase::Track;
-                        self.live_window = 0.0;
-                        self.live_on = 0.0;
-                        self.live_aim0 = self.yaw;
-                        self.live_tgt0 = self.target_yaw;
-                    }
+                    self.reset_track_window();
                 }
             }
             Phase::Track => {
-                self.track_clock += dt;
-                if self.strafe_track() {
-                    self.track_switch_in -= dt;
-                    let mult = SPEEDS[self.settings.speed].1;
-                    let speed = 34.0 * mult;
-                    if self.track_vel.abs() < 1.0 {
-                        self.track_vel = speed * Self::random_sign();
-                    }
-                    if self.track_switch_in <= 0.0 {
-                        self.track_vel = -self.track_vel.signum() * speed;
-                        self.track_switch_in = gen_range(0.28, 0.62);
-                        if self.settings.vertical && gen_range(0.0f32, 1.0) < 0.35 {
-                            let (pitch_min, pitch_max) = self.settings.pitch_range();
-                            self.target_pitch = (self.target_pitch + gen_range(-4.0, 4.0)).clamp(pitch_min, pitch_max);
-                        }
-                    }
-                    let yaw_limit = self.settings.yaw_half() * 0.8;
-                    if self.target_yaw > yaw_limit {
-                        self.track_vel = -speed;
-                        self.track_switch_in = gen_range(0.28, 0.5);
-                    } else if self.target_yaw < -yaw_limit {
-                        self.track_vel = speed;
-                        self.track_switch_in = gen_range(0.28, 0.5);
-                    }
-                    self.target_yaw += self.track_vel * dt;
-                } else {
-                    self.track_switch_in -= dt;
-                    if self.track_switch_in <= 0.0 {
-                        let mult = SPEEDS[self.settings.speed].1;
-                        let speed = gen_range(TRACK_BASE_SPEED.0, TRACK_BASE_SPEED.1) * mult;
-                        self.track_vel = speed * Self::random_sign();
-                        self.track_pitch_vel = speed * 0.45 * gen_range(0.3f32, 1.0) * Self::random_sign();
-                        self.track_switch_in = gen_range(0.35f32, 1.1) / mult.sqrt();
-                    }
-                    let yaw_limit = self.settings.yaw_half() * 0.8;
-                    if self.target_yaw > yaw_limit {
-                        self.track_vel = -self.track_vel.abs();
-                    } else if self.target_yaw < -yaw_limit {
-                        self.track_vel = self.track_vel.abs();
-                    }
-                    self.target_yaw += self.track_vel * dt;
-                    if self.settings.vertical {
-                        let (pitch_min, pitch_max) = self.settings.pitch_range();
-                        if self.target_pitch > pitch_max {
-                            self.track_pitch_vel = -self.track_pitch_vel.abs();
-                        } else if self.target_pitch < pitch_min.max(-2.0) {
-                            self.track_pitch_vel = self.track_pitch_vel.abs();
-                        }
-                        self.target_pitch += self.track_pitch_vel * dt;
-                    } else {
-                        self.target_pitch = 5.0 + 3.0 * (self.track_clock * 1.7).sin();
-                    }
-                }
-
+                let position = vec2(self.target_yaw, self.target_pitch);
+                let remaining = self.track_goal - position;
+                let step = 34.0 * SPEEDS[self.settings.speed].1 * dt;
+                let travel = remaining.clamp_length_max(step);
+                self.target_yaw += travel.x;
+                self.target_pitch += travel.y;
+                let gaze = vec2(self.yaw, self.pitch) - previous_aim;
+                self.follow_grace = follow_credit(self.follow_grace, gaze, travel, dt);
+                let following = self.follow_grace > 0.0 && self.aiming_at_target();
                 self.stats.track_total += dt;
-                if self.aiming_at_target() {
+                self.live_window += dt;
+                if following {
                     self.stats.track_on += dt;
+                    self.live_on += dt;
+                }
+                if !zoomed && (vec2(self.yaw, self.pitch) - position).length() < 5.0 {
+                    let step = vec2(self.deg_per_count, self.deg_per_count * self.v_ratio);
+                    let radius = (self.target_radius() / TARGET_DIST).atan().to_degrees();
+                    self.fine_motion.observe(counts, dt, step, radius, &mut self.stats);
+                } else {
+                    self.fine_motion = FineMotion::default();
+                }
+                if let Some(delay) = self.onset.advance(gaze, travel, dt) {
+                    self.stats.reaction_ms.push(delay);
+                    self.reset_track_window();
+                }
+                let arrived = remaining.length() <= step;
+                if self.live_window >= 0.5 || arrived {
+                    if self.onset.started { self.analyze_follow(); }
+                    self.reset_track_window();
+                }
+                if arrived {
+                    self.next_track_goal();
                 }
                 self.track_left -= dt;
-                if self.kind == TestKind::Live {
-                    self.live_window += dt;
-                    if self.aiming_at_target() {
-                        self.live_on += dt;
-                    }
-                    if self.live_window >= 1.4 {
-                        self.adapt_track();
-                        self.live_window = 0.0;
-                        self.live_on = 0.0;
-                        self.live_aim0 = self.yaw;
-                        self.live_tgt0 = self.target_yaw;
-                    }
-                }
                 if self.track_left <= 0.0 {
                     self.phase = Phase::Done;
                 }
@@ -884,7 +996,7 @@ impl AimTest {
         if self.kind == TestKind::Confirm && self.phase == Phase::Flick {
             self.flick_time_left -= dt;
             if self.flick_time_left <= 0.0 {
-                self.phase = Phase::Done;
+                self.start_tracking();
             }
         }
 
@@ -1023,9 +1135,10 @@ impl AimTest {
         let sideways = self.flick_side > 2.0
             && self.flick_overshoot < self.flick_side
             && (0.75..1.2).contains(&self.flick_reach);
-        if sideways {
+        if sideways || !self.flick_sample {
             return;
         }
+        self.stats.calibration_flicks += 1;
         let bias = if self.flick_overshoot > 2.0 {
             -1.0
         } else if self.flick_reach < 0.85 {
@@ -1041,26 +1154,28 @@ impl AimTest {
     }
 
     /// Le viseur qui traîne derrière la cible accélère la souris. Un viseur qui la double la ralentit.
-    fn adapt_track(&mut self) {
-        let aim = self.yaw - self.live_aim0;
-        let target = self.target_yaw - self.live_tgt0;
-        let on_target = self.live_on / self.live_window.max(0.1);
-        if target.abs() < 4.0 {
+    fn analyze_follow(&mut self) {
+        let gaze = vec2(self.yaw, self.pitch) - self.live_aim0;
+        let travel = vec2(self.target_yaw, self.target_pitch) - self.live_tgt0;
+        if travel.length() < 4.0 || gaze.length() < 0.6 || gaze.dot(travel) <= 0.0 {
             return;
         }
-        if on_target > 0.72 {
-            self.apply_bias(0.0);
-            return;
-        }
-        let ratio = aim / target;
-        let bias = if ratio > 1.35 || ratio < 0.0 {
-            -1.0
+        let ratio = gaze.dot(travel) / travel.length_squared();
+        self.stats.follow_samples += 1;
+        let bias = if self.live_on >= self.live_window * 0.72 {
+            0.0
         } else if ratio < 0.7 {
+            self.stats.slow_samples += 1;
             1.0
+        } else if ratio > 1.35 {
+            self.stats.fast_samples += 1;
+            -1.0
         } else {
             0.0
         };
-        self.apply_bias(bias);
+        if self.kind == TestKind::Live {
+            self.apply_bias(bias);
+        }
     }
 
     fn analyze_trace(&mut self) {
@@ -1087,7 +1202,33 @@ impl AimTest {
         self.flick_overshoot = overshoot;
         self.flick_reach = max_t;
         self.flick_side = side;
-        self.flick_sample = true;
+        self.flick_sample = directed_flick(max_t, vlen2.sqrt());
+
+        // Durée du premier geste puis des corrections jusqu'au clic, à partir de la trace.
+        if self.flick_sample {
+            let axis = vec2(v.0, v.1).normalize();
+            let progress = |sample: &(f64, f32, f32)| (vec2(sample.1, sample.2) - vec2(origin.0, origin.1)).dot(axis);
+            if let Some(start) = self.trace.iter().position(|sample| progress(sample) >= 0.6) {
+                let mut peak = progress(&self.trace[start]);
+                let mut peak_time = self.trace[start].0;
+                let mut stop = get_time();
+                for sample in &self.trace[start..] {
+                    let distance = progress(sample);
+                    if distance > peak {
+                        peak = distance;
+                        peak_time = sample.0;
+                    }
+                    if peak - distance > 0.35 || sample.0 - peak_time > 0.05 {
+                        self.flick_reach = peak / vlen2.sqrt();
+                        self.flick_overshoot = (peak - vlen2.sqrt()).max(0.0);
+                        stop = peak_time;
+                        break;
+                    }
+                }
+                self.stats.first_stroke_ms.push(((stop - self.trace[start].0) * 1000.0) as f32);
+                self.stats.adjustment_ms.push(((get_time() - stop).max(0.0) * 1000.0) as f32);
+            }
+        }
 
         let now = get_time();
         let recent: Vec<_> = self.trace.iter().copied().filter(|sample| now - sample.0 <= 0.22).collect();
@@ -1386,5 +1527,100 @@ pub fn draw_crosshair_at(crosshair: &Crosshair, cx: f32, cy: f32) {
     draw_line(cx, cy + gap, cx, cy + gap + len, w, color);
     if crosshair.dot {
         draw_circle(cx, cy, (w * 0.8).max(1.2), color);
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    #[test]
+    fn only_directed_motion_counts_towards_calibration() {
+        assert!(!directed_flick(0.0, 20.0));
+        assert!(!directed_flick(0.01, 20.0));
+        assert!(!directed_flick(-0.2, 20.0));
+        assert!(directed_flick(0.5, 10.0));
+        assert!(directed_flick(1.2, 10.0));
+    }
+}
+
+#[cfg(test)]
+mod tracking_tests {
+    use super::*;
+
+    #[test]
+    fn path_visits_both_axes_and_stays_above_floor() {
+        for radius in [0.78, 1.0] {
+            for half in [25.0, 50.0, 80.0] {
+                let goals = (0..8).map(|i| track_destination(i, half, true, radius)).collect::<Vec<_>>();
+                assert!((goals[0].x - goals[1].x).abs() > half);
+                assert!((goals[4].y - goals[5].y).abs() > half * 0.5);
+                assert!(goals.iter().all(|p| target_at(p.x, p.y).y > 0.6));
+                for sector in 0..8 {
+                    assert_eq!(track_destination(sector, half, false, radius).y, 5.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn correction_windows_are_comparable_across_fps_and_axes() {
+        for fps in [60, 120, 240] {
+            for axis in [Vec2::X, Vec2::Y] {
+                let mut bins = FineMotion::default();
+                let mut stats = Stats::default();
+                // Rejouer 60 impulsions entières de capteur par seconde pendant 2 s.
+                for frame in 0..(2 * fps) {
+                    let counts = if frame % (fps / 60) == 0 { axis } else { Vec2::ZERO };
+                    bins.observe(counts, 1.0 / fps as f32, vec2(0.1, 0.1), 1.0, &mut stats);
+                }
+                assert_eq!((stats.fine_windows, stats.coarse_steps), (40, 40));
+                assert!(stats.try_finer_dpi());
+            }
+        }
+    }
+
+    #[test]
+    fn reaction_clock_stops_once_after_directed_motion() {
+        let mut onset = PursuitOnset::default();
+        for _ in 0..10 {
+            assert!(onset.advance(Vec2::ZERO, Vec2::X, 0.01).is_none());
+        }
+        assert!(onset.advance(Vec2::Y, Vec2::X, 0.01).is_none());
+        let delay = onset.advance(Vec2::X, Vec2::X, 0.01).unwrap();
+        assert!((delay - 120.0).abs() < 0.01);
+        assert!(onset.advance(Vec2::X, Vec2::X, 0.01).is_none());
+    }
+
+    #[test]
+    fn stationary_mouse_cannot_start_or_sustain_credit() {
+        let travel = vec2(0.0, 1.0);
+        assert_eq!(follow_credit(0.0, Vec2::ZERO, travel, 0.016), 0.0);
+        assert_eq!(follow_credit(0.0, -travel, travel, 0.016), 0.0);
+        let mut grace = follow_credit(0.0, travel, travel, 0.016);
+        assert!(grace > 0.0);
+        for _ in 0..12 {
+            grace = follow_credit(grace, Vec2::ZERO, travel, 0.016);
+        }
+        assert_eq!(grace, 0.0);
+    }
+
+    #[test]
+    fn advice_requires_repeated_measurements() {
+        let mut stats = Stats::default();
+        assert_eq!(stats.tracking_sensitivity_factor(), None);
+        stats.follow_samples = 10;
+        stats.slow_samples = 7;
+        assert_eq!(stats.tracking_sensitivity_factor(), Some(1.05));
+        stats.slow_samples = 0;
+        stats.fast_samples = 7;
+        assert_eq!(stats.tracking_sensitivity_factor(), Some(0.95));
+        stats.fast_samples = 5;
+        assert_eq!(stats.tracking_sensitivity_factor(), Some(1.0));
+        stats.coarse_steps = 15;
+        stats.fine_windows = 29;
+        assert!(!stats.try_finer_dpi());
+        stats.fine_windows = 30;
+        assert!(stats.try_finer_dpi());
     }
 }

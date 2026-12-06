@@ -107,7 +107,11 @@ pub fn detect() -> Vec<MouseInfo> {
             }
         };
 
+        let usb_name = if path_text.to_ascii_uppercase().contains("VID_1B1C&PID_1B9E") {
+            Some("Corsair M65 RGB Ultra".to_owned())
+        } else { None };
         let name = match (product.is_empty(), manufacturer.is_empty(), brand) {
+            (true, _, _) if usb_name.is_some() => usb_name.unwrap(),
             (false, false, _) if !product.to_lowercase().contains(&manufacturer.to_lowercase()) => {
                 format!("{manufacturer} {product}")
             }

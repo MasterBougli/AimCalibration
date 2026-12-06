@@ -94,16 +94,24 @@ pub fn load_profile() -> Profile {
         return Profile::default();
     };
     let fallback = Profile::default();
-    let train = Settings {
+    let mut train = Settings {
         size: number(&text, "size", fallback.train.size, 5),
         speed: number(&text, "speed", fallback.train.speed, 4),
         motion: number(&text, "motion", fallback.train.motion, 3),
         lifetime: number(&text, "lifetime", fallback.train.lifetime, 4),
         zone: number(&text, "zone", fallback.train.zone, 3),
-        vertical: value(&text, "vertical").is_some_and(|v| v == "1"),
+        vertical: value(&text, "vertical").map_or(fallback.train.vertical, |v| v == "1"),
         duration: number(&text, "duration", fallback.train.duration, DURATIONS.len()),
         humanoid: value(&text, "humanoid").is_some_and(|v| v == "1"),
     };
+    // Les anciens préréglages Facile et Normal enregistraient vertical=0.
+    if value(&text, "tracking_version").is_none() && !train.vertical {
+        let multidirectional = Settings { vertical: true, ..train };
+        if matches!(multidirectional.matching_preset(), Some(0 | 1)) {
+            train = multidirectional;
+        }
+    }
+
     let mut profile = Profile {
         dpi: value(&text, "dpi").unwrap_or(&fallback.dpi).to_owned(),
         sens: value(&text, "sens").unwrap_or(&fallback.sens).to_owned(),
@@ -157,7 +165,7 @@ pub fn save_profile(profile: &Profile) {
     let Settings { size, speed, motion, lifetime, zone, vertical, duration, humanoid } = profile.train;
     let Crosshair { color, gap, length, thick, dot } = profile.crosshair;
     let text = format!(
-        "dpi={}\nsens={}\nfov={}\nvsens={}\nads={}\ninvert_y={}\nvolume={}\nweek={}\nweek_done={}\nweek_goal={}\ntransfer={}\ngame={}\nsize={size}\nspeed={speed}\nmotion={motion}\nlifetime={lifetime}\nzone={zone}\nvertical={}\nduration={duration}\nhumanoid={}\nx_color={color}\nx_gap={gap}\nx_length={length}\nx_thick={thick}\nx_dot={}\n",
+        "dpi={}\nsens={}\nfov={}\nvsens={}\nads={}\ninvert_y={}\nvolume={}\nweek={}\nweek_done={}\nweek_goal={}\ntransfer={}\ngame={}\nsize={size}\nspeed={speed}\nmotion={motion}\nlifetime={lifetime}\nzone={zone}\ntracking_version=2\nvertical={}\nduration={duration}\nhumanoid={}\nx_color={color}\nx_gap={gap}\nx_length={length}\nx_thick={thick}\nx_dot={}\n",
         profile.dpi,
         profile.sens,
         profile.fov,
